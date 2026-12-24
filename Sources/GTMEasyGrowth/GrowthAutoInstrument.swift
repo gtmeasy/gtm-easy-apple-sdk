@@ -27,15 +27,23 @@ import AppKit
 /// and launch classification are skipped and nothing is persisted, so the first production
 /// launch on the same device still fires `app.first_open`.
 public actor GrowthAutoInstrument {
+  /// Returns `odm_info` from Google's on-device measurement SDK, or `nil`. Receives the time of
+  /// the first launch, which Google's `setFirstLaunchTime` needs.
+  public typealias ODMInfoProvider = @Sendable (_ firstLaunchAt: Date) async -> String?
+
   private let analytics: GrowthAnalytics
   private let defaults: UserDefaults
   private let installState: GrowthInstallState
   private let probe: GrowthInstallProbe
+  private let odmInfoProvider: ODMInfoProvider?
+  private let odmInfoTimeout: TimeInterval
   private let trackBuildChanges: Bool
   private let now: @Sendable () -> Date
   private let appVersionProvider: @Sendable () -> String?
   private let buildNumberProvider: @Sendable () -> String?
   private var observers: [NSObjectProtocol] = []
+  /// Overlapping `start()` calls share one classification, so none of them can count a second install.
+  private var launchTask: Task<Void, Never>?
 
   #if os(macOS)
   // macOS posts `didBecomeActive` at launch and on every re-activation (e.g. cmd-tab).
@@ -44,6 +52,8 @@ public actor GrowthAutoInstrument {
   private var isActive = false
   #endif
 
+  /// `odmInfoProvider` is called before `app.first_open` only, and holds that event back for at
+  /// most `odmInfoTimeout` seconds. A later answer is still kept for later conversions.
   public init(
     analytics: GrowthAnalytics,
     defaults: UserDefaults = .standard,
@@ -51,12 +61,16 @@ public actor GrowthAutoInstrument {
     trackBuildChanges: Bool = false,
     now: @escaping @Sendable () -> Date = { Date() },
     appVersion: @escaping @Sendable () -> String? = { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String },
-    buildNumber: @escaping @Sendable () -> String? = { Bundle.main.infoDictionary?["CFBundleVersion"] as? String }
+    buildNumber: @escaping @Sendable () -> String? = { Bundle.main.infoDictionary?["CFBundleVersion"] as? String },
+    odmInfoTimeout: TimeInterval = 3,
+    odmInfoProvider: ODMInfoProvider? = nil
   ) {
     self.analytics = analytics
     self.defaults = defaults
     self.installState = GrowthInstallState(defaults: defaults)
     self.probe = installProbe
+    self.odmInfoProvider = odmInfoProvider
+    self.odmInfoTimeout = odmInfoTimeout
     self.trackBuildChanges = trackBuildChanges
     self.now = now
     self.appVersionProvider = appVersion
@@ -67,7 +81,14 @@ public actor GrowthAutoInstrument {
     let environment = await analytics.getEnvironment()
     // Emit the install/update classification BEFORE `app.opened` so the inaugural event
     // for an install is `app.first_open`, not a bare open.
-    await resolveAndFireLaunch(environment: environment)
+    if let launchTask {
+      await launchTask.value
+    } else {
+      let task = Task { await self.resolveAndFireLaunch(environment: environment) }
+      launchTask = task
+      await task.value
+      launchTask = nil
+    }
     await fireAppOpen()
     #if os(macOS)
     isActive = true
@@ -96,6 +117,7 @@ public actor GrowthAutoInstrument {
     // Before the probe and `resolveLaunch`, which persists first-open + baseline before
     // sending — a suppressed send would otherwise "succeed" as a noop and burn the install.
     guard !analytics.isSuppressed else { return }
+    let launchedAt = now()
     let version = appVersionProvider()
     let build = buildNumberProvider()
     // Pass the current value in `AppTransaction.originalAppVersion`'s key space so the probe can
@@ -112,14 +134,19 @@ public actor GrowthAutoInstrument {
       ? .unknown
       : await probe.priorInstallSignal(environment: environment, currentVersion: originalKeySpaceCurrent)
 
+    // Before `resolveLaunch`, which marks the install as counted: if the app is killed during
+    // this wait, the next launch still sends `app.first_open`.
+    if !installState.firstOpenFired, signal != .existed { await collectODMInfo(firstLaunchAt: launchedAt) }
+
     let launch = await installState.resolveLaunch(
       currentVersion: version,
       currentBuild: build,
       signal: signal,
       environment: environment,
       trackBuildChanges: trackBuildChanges,
-      now: now()
+      now: launchedAt
     )
+    await analytics.setFirstOpenAt(installState.installAt)
 
     switch launch {
     case .freshInstall:
@@ -143,6 +170,17 @@ public actor GrowthAutoInstrument {
       } catch { /* swallow — baseline unchanged on failure, so the update retries next launch */ }
     case .launch:
       break
+    }
+  }
+
+  /// Bounded wait. The provider stores its own answer, so one that arrives after the timeout is
+  /// kept for later conversions.
+  private func collectODMInfo(firstLaunchAt: Date) async {
+    guard let odmInfoProvider else { return }
+    let analytics = self.analytics
+    _ = await withTimeoutOrNil(seconds: odmInfoTimeout) { () -> Bool? in
+      if let info = await odmInfoProvider(firstLaunchAt) { await analytics.setOnDeviceMeasurementInfo(info) }
+      return true
     }
   }
 
