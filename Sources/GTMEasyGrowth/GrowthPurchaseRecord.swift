@@ -51,6 +51,12 @@ public struct GrowthPurchaseRecord: Sendable, Equatable {
     self.offerId = offerId
   }
 
+  /// Oldest first: by purchase date, then by transaction id compared as a number.
+  static func isOlder(_ a: GrowthPurchaseRecord, _ b: GrowthPurchaseRecord) -> Bool {
+    if a.purchaseDate != b.purchaseDate { return a.purchaseDate < b.purchaseDate }
+    return a.transactionId.compare(b.transactionId, options: .numeric) == .orderedAscending
+  }
+
   /// Properties for a `purchase.completed` event. Nil fields are omitted so the
   /// server only sees values StoreKit actually provided.
   public func completedProperties() -> [String: GrowthJSONValue] {

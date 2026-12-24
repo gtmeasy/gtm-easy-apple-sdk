@@ -197,15 +197,15 @@ await purchases.sync()
 
 Full guide: README, "Ad measurement on iOS". In short:
 
-- `Info.plist`, both at the top level: `NSAdvertisingAttributionReportEndpoint` and `AttributionCopyEndpoint`, both `https://gtmeasy.com`.
+- `Info.plist`, both at the top level: `NSAdvertisingAttributionReportEndpoint` and `AttributionCopyEndpoint`, both `https://gtmeasy.com`. Optional for re-engagement: Boolean `EligibleForAdAttributionKitReengagementPostbackCopies` = `YES`.
 - SKAdNetwork: set `automaticSKANUpdates: true` in the configuration. Or call it yourself:
 
 ```swift
-await GrowthClient.analytics.skan.registerForAttribution()   // every launch
+await GrowthClient.analytics.skan.registerForAttribution()   // every launch, after autoInstrument.start()
 await GrowthClient.analytics.skan.updateConversion(funnel: .onboarded)
 ```
 
-- Values never go down inside a conversion window. `revenue` counts only in USD. `GrowthSKAN.shared` is deprecated. Do not add AdAttributionKit calls: the system mirrors SKAdNetwork updates.
+- Values never go down inside a conversion window. `revenue` counts only in USD. Installs first launched with an SDK before 0.12.0 get no updates, because their earlier value is unknown. `GrowthSKAN.shared` is deprecated. Do not add AdAttributionKit calls: the system mirrors SKAdNetwork updates.
 - IDFA: only if the app already asks for ATT permission. After `authorized`, on every launch: `await analytics.setAdvertisingIdentifier(ASIdentifierManager.shared().advertisingIdentifier)`.
 - Consent: `await analytics.setAdConsent(adUserData:adPersonalization:)`. Pass `nil` for unknown, never a guess.
 - Google on-device measurement: `GrowthAutoInstrument(analytics:odmInfoProvider:)`.

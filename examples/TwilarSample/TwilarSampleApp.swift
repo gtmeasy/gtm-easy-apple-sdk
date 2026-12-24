@@ -4,10 +4,6 @@ import GTMEasyGrowth
 
 @main
 struct TwilarSampleApp: App {
-  init() {
-    Task { await GrowthClient.skan.registerForAttribution() }
-  }
-
   var body: some Scene {
     WindowGroup {
       ContentView()
@@ -29,5 +25,7 @@ struct TwilarSampleApp: App {
   @MainActor
   private func launchSequence() async {
     await GrowthClient.autoInstrument.start()
+    // After start(), so an install that is not new is recognized first.
+    await GrowthClient.skan.registerForAttribution()
   }
 }

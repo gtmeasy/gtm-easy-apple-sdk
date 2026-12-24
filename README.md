@@ -12,7 +12,10 @@ The SDK sends events to the GTM Easy ingestion API, identifies users, persists a
 - **SKAdNetwork values are safe across launches.** Use `analytics.skan`. A relaunch no longer resets the
   value to 0, a value never goes down inside a conversion window, and later windows are handled.
   Opt in to `automaticSKANUpdates` to drive it from trial and purchase events.
-- **Deprecated:** `GrowthSKAN.shared`. It cannot see `disabled` or `suppressTestBuilds`; use `analytics.skan`.
+- **`app.first_open` survives a failed send.** It is kept and sent again, with the same event id and time, on
+  the next launch or foreground until the server accepts it.
+- **Deprecated:** `GrowthSKAN.shared`. It now forwards to `analytics.skan` and does nothing before a
+  `GrowthAnalytics` exists.
 - **Changed:** `updateConversion` merges a lower value instead of applying it, and counts `revenue` only when
   the new `currency` argument is USD (the default).
 
@@ -117,6 +120,8 @@ await purchases.sync()
 
 Rules:
 - Each transaction is reported at most once (completed + refunded separately).
+- Transactions are sent oldest first. If a send fails, later ones of the same subscription wait for the next
+  `sync()`, so a trial always arrives before its first payment (v0.12.0).
 - First run baselines existing `Transaction.all` history without sending events.
 - Pass `isEnabled` per record — decide from `record.purchaseDate` (and `record.revocationDate`
   for refunds) whether tracking was allowed then and is allowed now. Suppressed sales are
@@ -325,10 +330,13 @@ static let autoInstrument = GrowthAutoInstrument(
 `app.updated` carries `{ from_version, from_build, to_version, to_build, reason, is_real_update }`.
 Update adoption shows up in the dashboard's per-version breakdown; it is never an install.
 
-> **At-most-once:** the first-open flag is persisted *before* the event is sent and is never
-> retried, so the SDK never double-counts an install. The trade-off is that a device that is
-> offline on its very first launch (and never relaunches at the same version online) can miss
-> `app.first_open`. Freshly downloaded apps are almost always online, so this is rare.
+> **Kept until accepted:** the install is classified once and its `app.first_open` is stored before
+> it is sent. If the send fails, the SDK sends the same event (same `eventId`, `occurredAt` and version)
+> on the next launch or foreground, until the server accepts it. If only the answer was lost, the
+> repeat has the same `eventId`, so the server can recognize it.
+
+Create one `GrowthAnalytics` and one `GrowthAutoInstrument` per app. Several instances that share the same
+`UserDefaults` are not supported.
 
 ## Identifying users
 
@@ -443,6 +451,9 @@ The first is for [SKAdNetwork](https://developer.apple.com/documentation/bundler
 the second for [AdAttributionKit](https://developer.apple.com/documentation/adattributionkit/configuring-an-advertised-app)
 (shown in Xcode as "AdAttributionKit - Postback Copy URL").
 
+To also receive copies of re-engagement postbacks, add the optional Boolean key
+`EligibleForAdAttributionKitReengagementPostbackCopies` with the value `YES`.
+
 ### 2. Set conversion values
 
 ```swift
@@ -454,14 +465,26 @@ let analytics = GrowthAnalytics(
 With `GrowthAutoInstrument.start()`, this registers the install on the first launch, opens the later
 conversion windows (days 3 to 7 and 8 to 35), and raises the value on `trial.started` and on the first paid
 `purchase.completed`. Renewals, refunds, family sharing and sandbox purchases do not count. Revenue counts
-only in USD; a purchase in another currency still counts as a purchase.
+only in USD; a purchase in another currency still counts as a purchase. Automatic updates run only when
+`environment` is `.production`.
+
+A payment that follows a free trial counts only if this device saw the trial. With `trackTrialStarted`, pass
+the `transactionId`; `GrowthPurchaseTracker` does this for you.
 
 To set values yourself:
 
 ```swift
+await autoInstrument.start()                    // first, so an existing install is recognized
 await analytics.skan.registerForAttribution()   // every launch; calls Apple only when needed
 await analytics.skan.updateConversion(funnel: .purchase, revenue: 9.99, currency: "USD")
 ```
+
+**Only new installs get updates.** Apple has no call to read the current value, and
+[a later update replaces an earlier one](https://developer.apple.com/documentation/storekit/skadnetwork/updatepostbackconversionvalue(_:coarsevalue:lockwindow:completionhandler:)).
+So the SDK sends nothing for an install whose earlier value it cannot know: one first launched with an SDK before
+0.12.0, or one that existed before tracking (`markInstalledBeforeTracking()` or the install probe). If your app
+set conversion values without this SDK before, call `markInstalledBeforeTracking()` for existing users. The gap
+closes by itself, because Apple's last window ends 35 days after the first launch.
 
 The SDK calls SKAdNetwork only. The system
 [mirrors those calls into AdAttributionKit](https://developer.apple.com/documentation/adattributionkit/adattributionkit-skadnetwork-interoperability).

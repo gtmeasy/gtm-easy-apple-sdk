@@ -1,6 +1,8 @@
 import Foundation
 
-/// Sends pending purchase actions in order, coordinating with the ledger.
+/// Sends pending purchase actions in order, coordinating with the ledger. After a failed send,
+/// later actions of the same original transaction wait for the next sync: the server reads a
+/// payment whose trial it has not seen as a renewal.
 enum GrowthPurchaseActionProcessor {
   static func process(
     actions: [GrowthPurchaseAction],
@@ -9,7 +11,7 @@ enum GrowthPurchaseActionProcessor {
     send: (GrowthPurchaseAction) async throws -> Void,
     ledger: GrowthPurchaseLedger
   ) async {
-    var failedCompletedIds: Set<String> = []
+    var heldBack: Set<String> = []
     for index in actions.indices {
       let action = actions[index]
       guard await shouldContinue() else {
@@ -18,7 +20,7 @@ enum GrowthPurchaseActionProcessor {
         }
         return
       }
-      if case .refunded(let record) = action, failedCompletedIds.contains(record.transactionId) {
+      if heldBack.contains(action.record.originalTransactionId) {
         await ledger.releaseInFlight(action)
         continue
       }
@@ -43,9 +45,7 @@ enum GrowthPurchaseActionProcessor {
         try await send(action)
         await ledger.markSent(action)
       } catch {
-        if case .completed(let record) = action {
-          failedCompletedIds.insert(record.transactionId)
-        }
+        heldBack.insert(action.record.originalTransactionId)
         // Not marked sent, so the next sync retries it.
         await ledger.releaseInFlight(action)
       }
