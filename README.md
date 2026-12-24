@@ -13,7 +13,7 @@ The SDK sends events to the GTM Easy ingestion API, identifies users, persists a
   value to 0, a value never goes down inside a conversion window, and later windows are handled.
   Opt in to `automaticSKANUpdates` to drive it from trial and purchase events.
 - **`app.first_open` survives a failed send.** It is kept and sent again, with the same event id and time, on
-  the next launch or foreground until the server accepts it.
+  the next launch or foreground until the server accepts or permanently refuses it.
 - **Deprecated:** `GrowthSKAN.shared`. It now forwards to `analytics.skan` and does nothing before a
   `GrowthAnalytics` exists.
 - **Changed:** `updateConversion` merges a lower value instead of applying it, and counts `revenue` only when
@@ -121,7 +121,8 @@ await purchases.sync()
 Rules:
 - Each transaction is reported at most once (completed + refunded separately).
 - Transactions are sent oldest first. If a send fails, later ones of the same subscription wait for the next
-  `sync()`, so a trial always arrives before its first payment (v0.12.0).
+  `sync()`, so a trial always arrives before its first payment (v0.12.0). A transaction the server permanently
+  refuses (400, 404, 409, 413 or 422) is not sent again and holds nothing back; its refund is not sent either.
 - First run baselines existing `Transaction.all` history without sending events.
 - Pass `isEnabled` per record — decide from `record.purchaseDate` (and `record.revocationDate`
   for refunds) whether tracking was allowed then and is allowed now. Suppressed sales are
@@ -332,7 +333,8 @@ Update adoption shows up in the dashboard's per-version breakdown; it is never a
 
 > **Kept until accepted:** the install is classified once and its `app.first_open` is stored before
 > it is sent. If the send fails, the SDK sends the same event (same `eventId`, `occurredAt` and version)
-> on the next launch or foreground, until the server accepts it. If only the answer was lost, the
+> on the next launch or foreground, until the server accepts it. A permanent refusal (400, 404, 409, 413 or
+> 422) also ends it; 401 and 403 do not, because a wrong key can be repaired. If only the answer was lost, the
 > repeat has the same `eventId`, so the server can recognize it.
 
 Create one `GrowthAnalytics` and one `GrowthAutoInstrument` per app. Several instances that share the same
@@ -484,7 +486,12 @@ await analytics.skan.updateConversion(funnel: .purchase, revenue: 9.99, currency
 So the SDK sends nothing for an install whose earlier value it cannot know: one first launched with an SDK before
 0.12.0, or one that existed before tracking (`markInstalledBeforeTracking()` or the install probe). If your app
 set conversion values without this SDK before, call `markInstalledBeforeTracking()` for existing users. The gap
-closes by itself, because Apple's last window ends 35 days after the first launch.
+closes by itself, because Apple's last window ends after 35 days.
+
+The windows start when Apple accepts the first update, so call `registerForAttribution()` on the first launch.
+Apple's pages differ here: [one says](https://developer.apple.com/documentation/adattributionkit/testing-adattributionkit-with-developer-mode)
+the window begins with the first update, [another](https://developer.apple.com/documentation/storekit/receiving-postbacks-in-multiple-conversion-windows)
+with the first launch. Registering on the first launch makes both the same.
 
 The SDK calls SKAdNetwork only. The system
 [mirrors those calls into AdAttributionKit](https://developer.apple.com/documentation/adattributionkit/adattributionkit-skadnetwork-interoperability).

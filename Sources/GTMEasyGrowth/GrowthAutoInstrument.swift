@@ -9,7 +9,7 @@ import AppKit
 #endif
 
 /// Fires the right install/lifecycle events with no per-event integration:
-/// - `app.first_open` once, only for a genuine fresh install, repeated until the server accepts it,
+/// - `app.first_open` once, only for a genuine fresh install, repeated until the server accepts or permanently refuses it,
 /// - `app.updated` when the version/build changes between launches, or when the SDK first
 ///   runs on a device that pre-existed install tracking (never counted as an install),
 /// - `app.opened` on every foreground transition.
@@ -194,7 +194,7 @@ public actor GrowthAutoInstrument {
     if let deliveryTask { return await deliveryTask.value }
     guard let pending = installState.pendingFirstOpen else { return }
     let task = Task {
-      if await analytics.deliver(pending) { await installState.clearPendingFirstOpen() }
+      if await analytics.deliver(pending) != .failed { await installState.clearPendingFirstOpen() }
     }
     deliveryTask = task
     await task.value

@@ -17,6 +17,10 @@ import StoreKit
 ///   needs before it sends a postback for that window;
 /// - a rejected update is tried again on the next call.
 ///
+/// The windows are counted from the first update Apple accepts, not from the first launch. Apple:
+/// "The conversion window begins when the installed app first updates the conversion value."
+/// https://developer.apple.com/documentation/adattributionkit/testing-adattributionkit-with-developer-mode
+///
 /// Only an install whose first launch had this SDK version (0.12.0 or later) gets updates. Apple
 /// has no call to read the current value, and a later call replaces an earlier one, also with a
 /// lower value. For any other install the earlier value is unknown, so nothing is sent.
@@ -57,9 +61,9 @@ public actor GrowthSKAN {
     self.isNewInstall = isNewInstall
     self.poster = poster
     self.now = now
-    self.initialState = isNewInstall ? GrowthSKANState(firstLaunchAt: now()) : nil
+    self.initialState = isNewInstall ? GrowthSKANState() : nil
     // Stored now, not at the first update: a later launch must still see that this install is
-    // known from its first launch, and when that was.
+    // known from its first launch.
     if !isSuppressed, poster != nil, let initialState, defaults.data(forKey: Self.stateKey) == nil,
        let data = try? JSONEncoder().encode(initialState) {
       growthPersistOnMain { defaults.set(data, forKey: Self.stateKey) }
@@ -150,7 +154,7 @@ public actor GrowthSKAN {
     // Stored before the call: transactions and values must survive a kill or a failure.
     if state != loaded { await store(state) }
     guard !state.isPosted, await post(state, poster: poster) else { return }
-    state.markAccepted()
+    state.markAccepted(at: now())
     await store(state)
   }
 
@@ -231,6 +235,8 @@ struct GrowthSKANUpdate: Equatable, Sendable {
   /// StoreKit ids, when the event has them. They decide whether a payment is new or a renewal.
   var transactionId: String?
   var originalTransactionId: String?
+  /// The payment was taken back. It never raises the value, but it uses up its trial.
+  var isRevoked = false
 
   var revenueUSD: Double { currency?.uppercased() == "USD" ? revenue : 0 }
 
@@ -249,8 +255,7 @@ struct GrowthSKANUpdate: Equatable, Sendable {
       if case .number(let value)? = properties[key] { return value }
       return nil
     }
-    guard string("store_environment") ?? "production" == "production", properties["family_shared"] != .bool(true),
-          properties["revocation_date"] == nil else { return nil }
+    guard string("store_environment") ?? "production" == "production", properties["family_shared"] != .bool(true) else { return nil }
     let transactionId = string("transaction_id")
     let originalId = string("original_transaction_id") ?? transactionId
     func update(_ funnel: GrowthSKANFunnelStage, revenue: Double = 0) -> GrowthSKANUpdate {
@@ -258,6 +263,15 @@ struct GrowthSKANUpdate: Equatable, Sendable {
         funnel: funnel, revenue: revenue, currency: metricLabel ?? string("currency"),
         transactionId: transactionId, originalTransactionId: originalId
       )
+    }
+
+    if event == "purchase.refunded" || (event == "purchase.completed" && properties["revocation_date"] != nil) {
+      // A trial has no payment to take back: price 0, or no price on an introductory offer.
+      if let price = number("price") ?? metricValue { guard price != 0 else { return nil } }
+      else if string("offer_type") == "introductory" { return nil }
+      var revoked = update(.purchase)
+      revoked.isRevoked = true
+      return revoked
     }
 
     switch event {
@@ -277,7 +291,8 @@ struct GrowthSKANUpdate: Equatable, Sendable {
 
 /// Persisted conversion state. Pure, so every rule is testable without StoreKit.
 struct GrowthSKANState: Codable, Equatable {
-  let firstLaunchAt: Date
+  /// When Apple accepted the first update. `nil`: no window is running yet.
+  private(set) var windowsStartedAt: Date?
   /// 0, 1 or 2.
   private(set) var window = 0
   /// Highest value so far. Kept across windows: SKAdNetwork 4 ignores it after the first one, and
@@ -300,16 +315,15 @@ struct GrowthSKANState: Codable, Equatable {
   /// Per list. The windows end after 35 days, so an install stays far below it.
   static let maxStoredIds = 200
 
-  init(firstLaunchAt: Date) { self.firstLaunchAt = firstLaunchAt }
-
-  mutating func markAccepted() {
+  mutating func markAccepted(at date: Date) {
+    if windowsStartedAt == nil { windowsStartedAt = date }
     isPosted = true
     if wantsLock { isLocked = true }
   }
 
-  /// Apple: the windows end 2, 7 and 35 days after the first launch. `nil` after the last one.
-  static func window(at date: Date, firstLaunchAt: Date) -> Int? {
-    let days = date.timeIntervalSince(firstLaunchAt) / 86_400
+  /// Apple: the windows end 2, 7 and 35 days after they started. `nil` after the last one.
+  static func window(at date: Date, startedAt: Date) -> Int? {
+    let days = date.timeIntervalSince(startedAt) / 86_400
     if days < 2 { return 0 }
     if days < 7 { return 1 }
     return days < 35 ? 2 : nil
@@ -317,7 +331,8 @@ struct GrowthSKANState: Codable, Equatable {
 
   /// Move to the window for `date`. Returns false when no update can count any more.
   mutating func advance(to date: Date, hasWindows: Bool) -> Bool {
-    guard let current = Self.window(at: date, firstLaunchAt: firstLaunchAt) else { return false }
+    guard let windowsStartedAt else { return true }
+    guard let current = Self.window(at: date, startedAt: windowsStartedAt) else { return false }
     // `>`: a clock set back must not reopen an earlier window.
     if hasWindows, current > window {
       window = current
@@ -352,7 +367,12 @@ struct GrowthSKANState: Codable, Equatable {
   /// differs from its original id is a renewal, unless it is the first payment after a trial that
   /// was seen on this device.
   private mutating func isNewConversion(_ update: GrowthSKANUpdate) -> Bool {
-    guard let id = update.transactionId, let original = update.originalTransactionId else { return true }
+    guard let id = update.transactionId, let original = update.originalTransactionId else { return !update.isRevoked }
+    if update.isRevoked {
+      if !handledTransactions.contains(id) { Self.remember(id, in: &handledTransactions) }
+      if id != original { openTrials.removeAll { $0 == original } }
+      return false
+    }
     guard !handledTransactions.contains(id) else { return false }
     Self.remember(id, in: &handledTransactions)
     let isFollowUp = id != original

@@ -27,6 +27,25 @@ actor SwitchableSession: GrowthHTTPSession {
   var names: [String] { bodies.compactMap { $0["eventName"] as? String } }
 }
 
+/// Stops storing after some writes, like a process that is killed between two of them.
+private final class KilledDefaults: UserDefaults {
+  private var writesLeft = Int.max
+  convenience init(suite: String, allowedWrites: Int) {
+    self.init(suiteName: suite)!
+    writesLeft = allowedWrites
+  }
+  private func write(_ action: () -> Void) {
+    guard writesLeft > 0 else { return }
+    writesLeft -= 1
+    action()
+  }
+  // One entry point for all types, so each call counts once.
+  override func set(_ value: Any?, forKey key: String) { write { super.set(value, forKey: key) } }
+  override func set(_ value: Bool, forKey key: String) { set(value as Any?, forKey: key) }
+  override func set(_ value: Double, forKey key: String) { set(value as Any?, forKey: key) }
+  override func removeObject(forKey key: String) { write { super.removeObject(forKey: key) } }
+}
+
 final class GrowthFirstOpenDeliveryTests: XCTestCase {
   private func freshDefaults() -> UserDefaults {
     UserDefaults(suiteName: "GrowthFirstOpenDeliveryTests-\(UUID().uuidString)")!
@@ -77,6 +96,53 @@ final class GrowthFirstOpenDeliveryTests: XCTestCase {
     await app.stop()
     let names = await session.names
     XCTAssertEqual(names.filter { $0 == "app.first_open" }.count, 2)
+  }
+
+  func testOnlyAPermanentRefusalEndsFirstOpenDelivery() async throws {
+    for (status, attempts) in [(400, 1), (404, 1), (409, 1), (413, 1), (422, 1), (401, 2), (403, 2), (408, 2), (429, 2), (500, 2)] {
+      let defaults = freshDefaults()
+      let session = SwitchableSession(status: status)
+      for _ in 0..<2 {
+        let app = instrument(defaults, session)
+        await app.start()
+        await app.stop()
+      }
+      let names = await session.names
+      XCTAssertEqual(names.filter { $0 == "app.first_open" }.count, attempts, "\(status)")
+    }
+  }
+
+  func testKillBetweenInstallWritesNeverLosesTheInstall() async throws {
+    for allowed in 0...12 {
+      let suite = "GrowthFirstOpenDeliveryTests-kill-\(UUID().uuidString)"
+      let dying = GrowthInstallState(defaults: KilledDefaults(suite: suite, allowedWrites: allowed))
+      _ = await dying.resolveLaunch(
+        currentVersion: "1", currentBuild: "1", signal: .fresh, environment: .production,
+        trackBuildChanges: false, now: Date(timeIntervalSince1970: 1_700_000_000)
+      )
+      let session = SwitchableSession(status: 201)
+      let app = instrument(UserDefaults(suiteName: suite)!, session)
+      await app.start()
+      await app.stop()
+      let names = await session.names
+      XCTAssertEqual(names, ["app.first_open", "app.opened"], "killed after \(allowed) writes")
+    }
+  }
+
+  func testKillWhileMarkingAnExistingInstallNeverLeavesAFirstOpenTime() async throws {
+    for allowed in 0...8 {
+      let suite = "GrowthFirstOpenDeliveryTests-mark-\(UUID().uuidString)"
+      // An earlier launch was killed before it finished classifying the install.
+      let earlier = UserDefaults(suiteName: suite)!
+      earlier.set(1_700_000_000.0, forKey: GrowthInstallState.Keys.installAt)
+      earlier.set(Data("{}".utf8), forKey: GrowthInstallState.Keys.pendingFirstOpen)
+      let dying = GrowthInstallState(defaults: KilledDefaults(suite: suite, allowedWrites: allowed))
+      await dying.markInstalledBeforeTracking(currentVersion: "1", currentBuild: "1")
+      let after = GrowthInstallState(defaults: UserDefaults(suiteName: suite)!)
+      guard after.firstOpenFired else { continue }
+      XCTAssertNil(after.firstOpenAt, "killed after \(allowed) writes")
+      XCTAssertNil(after.defaults.data(forKey: GrowthInstallState.Keys.pendingFirstOpen), "killed after \(allowed) writes")
+    }
   }
 
   func testAcceptedFirstOpenWithUnreadableAnswerIsNotSentAgain() async throws {

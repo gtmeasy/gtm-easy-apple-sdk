@@ -324,19 +324,13 @@ public actor GrowthAnalytics {
   }
 
   /// Send the install event that `GrowthAutoInstrument` keeps until the server accepts it. Every
-  /// attempt has the same id and time, which the server uses to recognize a repeat. Returns
-  /// whether the server accepted it.
-  func deliver(_ pending: GrowthPendingFirstOpen) async -> Bool {
-    do {
+  /// attempt has the same id and time, which the server uses to recognize a repeat.
+  func deliver(_ pending: GrowthPendingFirstOpen) async -> GrowthDeliveryResult {
+    await GrowthDeliveryResult {
       _ = try await send(
         "app.first_open", appVersion: pending.appVersion, buildNumber: pending.buildNumber,
         eventId: pending.eventId, occurredAt: Self.iso8601Milliseconds(pending.occurredAt)
       )
-      return true
-    } catch is DecodingError {
-      return true  // a 2xx whose body this SDK version cannot read
-    } catch {
-      return false
     }
   }
 

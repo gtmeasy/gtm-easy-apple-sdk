@@ -10,18 +10,25 @@ final class GrowthPurchaseOrderTests: XCTestCase {
   /// Accepts everything except the listed transactions, and records what it accepted.
   private actor Server: GrowthHTTPSession {
     private(set) var accepted: [String] = []
+    /// Every request, also the ones answered with an error.
+    private(set) var attempts: [String] = []
+    private var rejectStatus = 503
+    private var body = #"{"event":null,"warnings":[]}"#
     private var rejected: Set<String> = []
     private var delayed: Set<String> = []
-    func reject(_ ids: Set<String>) { rejected = ids }
+    func reject(_ ids: Set<String>, status: Int = 503) { rejected = ids; rejectStatus = status }
+    func answer(_ text: String) { body = text }
     func delay(_ ids: Set<String>) { delayed = ids }
     func data(for request: URLRequest) async throws -> (Data, URLResponse) {
       let json = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
       let id = (json?["properties"] as? [String: Any])?["transaction_id"] as? String ?? "?"
       if delayed.contains(id) { try await Task.sleep(nanoseconds: 100_000_000) }
       let ok = !rejected.contains(id)
-      if ok { accepted.append((json?["eventName"] as? String == "purchase.refunded" ? "refund-" : "") + id) }
-      return (Data(#"{"event":null,"warnings":[]}"#.utf8),
-              HTTPURLResponse(url: request.url!, statusCode: ok ? 201 : 503, httpVersion: nil, headerFields: nil)!)
+      let name = (json?["eventName"] as? String == "purchase.refunded" ? "refund-" : "") + id
+      attempts.append(name)
+      if ok { accepted.append(name) }
+      return (Data(body.utf8),
+              HTTPURLResponse(url: request.url!, statusCode: ok ? 201 : rejectStatus, httpVersion: nil, headerFields: nil)!)
     }
   }
 
@@ -81,6 +88,45 @@ final class GrowthPurchaseOrderTests: XCTestCase {
     await tracker.sync()
     let second = await server.accepted
     XCTAssertEqual(second, ["7", "1", "2", "refund-2", "3"])
+  }
+
+  func testRefusedTransactionIsNotRepeatedAndHoldsNothingBack() async {
+    for status in [400, 404, 409, 413, 422] {
+      let server = Server(), store = Store()
+      let tracker = await tracker(server, store)
+      // The refused sale is refunded too: a refund without its sale would make revenue negative.
+      await store.set([record("1", at: 0, revoked: true), record("2", original: "1", at: 10)])
+      await server.reject(["1"], status: status)
+      await tracker.sync()
+      await tracker.sync()
+      let attempts = await server.attempts
+      XCTAssertEqual(attempts, ["1", "2"], "\(status)")
+    }
+  }
+
+  func testTemporaryFailureIsRepeatedAndHoldsLaterPaymentsBack() async {
+    for status in [401, 403, 408, 429, 500, 503] {
+      let server = Server(), store = Store()
+      let tracker = await tracker(server, store)
+      await store.set([record("1", at: 0), record("2", original: "1", at: 10)])
+      await server.reject(["1"], status: status)
+      await tracker.sync()
+      await server.reject([])
+      await tracker.sync()
+      let attempts = await server.attempts
+      XCTAssertEqual(attempts, ["1", "1", "2"], "\(status)")
+    }
+  }
+
+  func testAcceptedTransactionWithUnreadableAnswerIsSent() async {
+    let server = Server(), store = Store()
+    let tracker = await tracker(server, store)
+    await store.set([record("1", at: 0), record("2", original: "1", at: 10)])
+    await server.answer("not json")
+    await tracker.sync()
+    await tracker.sync()
+    let attempts = await server.attempts
+    XCTAssertEqual(attempts, ["1", "2"])
   }
 
   func testTrackedPaymentDoesNotOvertakeAFailedTrial() async {

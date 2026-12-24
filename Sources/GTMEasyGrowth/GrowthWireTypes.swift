@@ -25,6 +25,28 @@ public enum GrowthAnalyticsError: Error, Equatable, Sendable {
   case ingestRejected(statusCode: Int, body: String?)
 }
 
+/// What a send means for an event the SDK keeps until it is delivered. The only place for this rule.
+enum GrowthDeliveryResult: Equatable, Sendable {
+  case accepted
+  /// The same event would always get this answer: never send it again.
+  case refused
+  /// Worth another attempt. Includes 401 and 403, because a wrong key can be repaired.
+  case failed
+
+  init(of send: () async throws -> Void) async {
+    do {
+      try await send()
+      self = .accepted
+    } catch is DecodingError {
+      self = .accepted  // a 2xx whose body this SDK version cannot read
+    } catch GrowthAnalyticsError.ingestRejected(let statusCode, _) where [400, 404, 409, 413, 422].contains(statusCode) {
+      self = .refused
+    } catch {
+      self = .failed
+    }
+  }
+}
+
 // Request bodies POSTed by `GrowthAnalytics`. Internal so the actor file stays focused on
 // behaviour; never part of the public API.
 

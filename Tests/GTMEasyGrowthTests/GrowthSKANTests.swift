@@ -76,7 +76,7 @@ final class GrowthSKANTests: XCTestCase {
   func testWindowBoundariesMatchApple() {
     let cases: [(Double, Int?)] = [(-1, 0), (0, 0), (1.99, 0), (2, 1), (6.99, 1), (7, 2), (34.99, 2), (35, nil)]
     for (days, expected) in cases {
-      XCTAssertEqual(GrowthSKANState.window(at: start.addingTimeInterval(days * day), firstLaunchAt: start), expected, "\(days)")
+      XCTAssertEqual(GrowthSKANState.window(at: start.addingTimeInterval(days * day), startedAt: start), expected, "\(days)")
     }
   }
 
@@ -101,20 +101,19 @@ final class GrowthSKANTests: XCTestCase {
     XCTAssertEqual(calls.map(\.lock), [false, false])
   }
 
-  func testFailedUpdateIsRetriedOnNextLaunchWithTheSameWindowStart() async {
+  func testFailedUpdateIsRetriedOnNextLaunch() async {
     let defaults = freshDefaults(), recorder = Recorder()
     await recorder.setFailing(true)
     await launch(defaults, recorder).updateConversion(funnel: .trial)
     await recorder.setFailing(false)
     await launch(defaults, recorder, days: 1).registerForAttribution()
     await launch(defaults, recorder, days: 1).registerForAttribution()
-    await launch(defaults, recorder, days: 2.5).registerForAttribution()
     let calls = await recorder.calls
-    XCTAssertEqual(calls.map(\.fine), [4, 4, 4])  // failed, retried, then window 2
+    XCTAssertEqual(calls.map(\.fine), [4, 4])  // failed, then accepted once
   }
 
   func testStoredTransactionIdsAreBounded() {
-    var state = GrowthSKANState(firstLaunchAt: start)
+    var state = GrowthSKANState()
     for i in 0..<500 { state.apply(update(price: 0, id: "\(i)", original: "\(i)", offerType: "introductory")!, canLock: true) }
     XCTAssertEqual(state.handledTransactions.count, GrowthSKANState.maxStoredIds)
     XCTAssertEqual(state.openTrials.last, "499")
@@ -168,11 +167,12 @@ final class GrowthSKANTests: XCTestCase {
     XCTAssertNil(update(price: 5, environment: "sandbox"))
     XCTAssertNil(update(price: 5, familyShared: true))
     XCTAssertEqual(GrowthSKANUpdate.from(event: "trial.started", properties: [:], metricValue: nil, metricLabel: nil)?.funnel, .trial)
-    XCTAssertNil(GrowthSKANUpdate.from(event: "purchase.refunded", properties: [:], metricValue: -5, metricLabel: "USD"))
+    XCTAssertEqual(GrowthSKANUpdate.from(event: "purchase.refunded", properties: [:], metricValue: -5, metricLabel: "USD")?.isRevoked, true)
+    XCTAssertNil(GrowthSKANUpdate.from(event: "app.opened", properties: [:], metricValue: nil, metricLabel: nil))
   }
 
   func testFirstPaymentAfterTrialCountsAndRenewalDoesNot() {
-    var state = GrowthSKANState(firstLaunchAt: start)
+    var state = GrowthSKANState()
     state.apply(update(price: 0, offerType: "introductory")!, canLock: true)
     state.apply(update(price: 7, id: "2")!, canLock: true)
     let converted = state

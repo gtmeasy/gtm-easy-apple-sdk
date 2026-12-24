@@ -2,7 +2,8 @@ import Foundation
 
 /// Sends pending purchase actions in order, coordinating with the ledger. After a failed send,
 /// later actions of the same original transaction wait for the next sync: the server reads a
-/// payment whose trial it has not seen as a renewal.
+/// payment whose trial it has not seen as a renewal. A permanently refused transaction holds
+/// nothing back and is not sent again.
 enum GrowthPurchaseActionProcessor {
   static func process(
     actions: [GrowthPurchaseAction],
@@ -41,10 +42,17 @@ enum GrowthPurchaseActionProcessor {
           continue
         }
       }
-      do {
-        try await send(action)
+      switch await GrowthDeliveryResult(of: { try await send(action) }) {
+      case .accepted:
         await ledger.markSent(action)
-      } catch {
+      case .refused:
+        // Like a sale without consent: its refund must not be sent either, or revenue goes negative.
+        if case .completed(let record) = action {
+          await ledger.markSuppressed(record)
+        } else {
+          await ledger.markSent(action)
+        }
+      case .failed:
         heldBack.insert(action.record.originalTransactionId)
         // Not marked sent, so the next sync retries it.
         await ledger.releaseInFlight(action)

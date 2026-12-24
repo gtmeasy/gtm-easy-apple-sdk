@@ -142,7 +142,43 @@ final class GrowthSKANAnalyticsTests: XCTestCase {
     let recorder = Recorder()
     try await buy(launch(freshDefaults(), recorder), "1", price: 60, revoked: true)
     let fine = await recorder.fine
-    XCTAssertEqual(fine, [])
+    XCTAssertTrue(fine.allSatisfy { $0 == 0 })  // at most the install itself
+  }
+
+  func testRevokedFirstPaymentClosesItsTrial() async throws {
+    let defaults = freshDefaults(), recorder = Recorder()
+    let analytics = launch(defaults, recorder)
+    try await buy(analytics, "1", price: 0, offerType: "introductory")
+    try await buy(analytics, "2", original: "1", price: 7, revoked: true)
+    try await buy(launch(defaults, recorder), "3", original: "1", price: 60)
+    let fine = await recorder.fine
+    XCTAssertEqual(fine, [4])
+  }
+
+  func testRefundEventClosesTheTrialOfAPaymentNeverSeen() async throws {
+    let recorder = Recorder()
+    let analytics = launch(freshDefaults(), recorder)
+    try await buy(analytics, "1", price: 0, offerType: "introductory")
+    _ = try await analytics.trackPurchaseRefunded(GrowthPurchaseRecord(
+      transactionId: "2", originalTransactionId: "1", productId: "p", price: 7, currency: "USD",
+      purchaseDate: start, revocationDate: start
+    ))
+    try await buy(analytics, "3", original: "1", price: 60)
+    let fine = await recorder.fine
+    XCTAssertEqual(fine, [4])
+  }
+
+  func testRefundedTrialStaysOpenForItsFirstPayment() async throws {
+    let recorder = Recorder()
+    let analytics = launch(freshDefaults(), recorder)
+    try await buy(analytics, "1", price: 0, offerType: "introductory")
+    _ = try await analytics.trackPurchaseRefunded(GrowthPurchaseRecord(
+      transactionId: "1", originalTransactionId: "1", productId: "p", price: 0, currency: "USD",
+      purchaseDate: start, revocationDate: start, offerType: "introductory"
+    ))
+    try await buy(analytics, "2", original: "1", price: 60)
+    let fine = await recorder.fine
+    XCTAssertEqual(fine, [4, 54])
   }
 
   // MARK: - Installs with an unknown earlier value
@@ -196,9 +232,28 @@ final class GrowthSKANAnalyticsTests: XCTestCase {
     let defaults = freshDefaults(), recorder = Recorder()
     _ = try await launch(defaults, recorder).track("feature.used")  // SKAN not used on launch one
     await launch(defaults, recorder, days: 1).skan.updateConversion(funnel: .trial)
-    await launch(defaults, recorder, days: 2.5).skan.registerForAttribution()  // window 2, from launch one
     let fine = await recorder.fine
-    XCTAssertEqual(fine, [4, 4])
+    XCTAssertEqual(fine, [4])
+  }
+
+  func testWindowsAreCountedFromTheFirstAcceptedUpdate() async throws {
+    let defaults = freshDefaults(), recorder = Recorder()
+    _ = launch(defaults, recorder)
+    await recorder.setFailing(true)
+    await launch(defaults, recorder, days: 0.5).skan.registerForAttribution()  // rejected: starts nothing
+    await recorder.setFailing(false)
+    await launch(defaults, recorder, days: 1).skan.updateConversion(funnel: .purchase, revenue: 60)
+    // Day 2.5 after the launch is day 1.5 for Apple: a new coarse value here would lower this window.
+    await launch(defaults, recorder, days: 2.5).skan.registerForAttribution()
+    let early = await recorder.coarse
+    XCTAssertEqual(early, [.low, .high])
+    await launch(defaults, recorder, days: 3.1).skan.registerForAttribution()
+    await launch(defaults, recorder, days: 7.9).skan.registerForAttribution()
+    await launch(defaults, recorder, days: 8.1).skan.registerForAttribution()
+    await launch(defaults, recorder, days: 35.9).skan.updateConversion(funnel: .purchase, revenue: 60)
+    await launch(defaults, recorder, days: 36.1).skan.updateConversion(funnel: .purchase, revenue: 500)
+    let all = await recorder.coarse
+    XCTAssertEqual(all, [.low, .high, .low, .low, .high])
   }
 
   // MARK: - Lock
