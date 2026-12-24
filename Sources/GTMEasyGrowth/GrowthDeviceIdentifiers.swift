@@ -15,10 +15,11 @@ import UIKit
 ///   `hw.model` on macOS (e.g. `Mac15,3`). The server
 ///   maps this to a marketing name (`iPhone 16 Pro`) for Discord / dashboards;
 ///   clients must not maintain that table.
+/// - **OS build** (`kern.osversion`, e.g. `22F76`)
 /// - **OS version**, **manufacturer** (`Apple`), **physical memory bytes**
 ///
-/// The SDK deliberately does not touch the advertising identifier (IDFA) or
-/// AppTrackingTransparency.
+/// The advertising identifier (IDFA) is never read here: the SDK does not link AdSupport.
+/// See `GrowthAnalytics.setAdvertisingIdentifier(_:)`.
 public actor GrowthDeviceIdentifiers {
   public static let shared = GrowthDeviceIdentifiers()
 
@@ -31,7 +32,8 @@ public actor GrowthDeviceIdentifiers {
       deviceModel: readMachineIdentifier(),
       deviceManufacturer: "Apple",
       osVersion: readOSVersion(),
-      physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory
+      physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory,
+      osBuild: readSysctlString("kern.osversion")
     )
   }
 
@@ -90,19 +92,23 @@ public struct GrowthDeviceSnapshot: Sendable {
   public let osVersion: String?
   /// `ProcessInfo.processInfo.physicalMemory` (bytes).
   public let physicalMemoryBytes: UInt64?
+  /// OS build from `kern.osversion` (`22F76`).
+  public let osBuild: String?
 
   public init(
     idfv: String?,
     deviceModel: String? = nil,
     deviceManufacturer: String? = nil,
     osVersion: String? = nil,
-    physicalMemoryBytes: UInt64? = nil
+    physicalMemoryBytes: UInt64? = nil,
+    osBuild: String? = nil
   ) {
     self.idfv = idfv
     self.deviceModel = deviceModel
     self.deviceManufacturer = deviceManufacturer
     self.osVersion = osVersion
     self.physicalMemoryBytes = physicalMemoryBytes
+    self.osBuild = osBuild
   }
 
   public var asProperties: [String: GrowthJSONValue] {
@@ -111,6 +117,7 @@ public struct GrowthDeviceSnapshot: Sendable {
     if let deviceModel { out["device_model"] = .string(deviceModel) }
     if let deviceManufacturer { out["device_manufacturer"] = .string(deviceManufacturer) }
     if let osVersion { out["os_version"] = .string(osVersion) }
+    if let osBuild { out["os_build"] = .string(osBuild) }
     if let physicalMemoryBytes {
       out["physical_memory_bytes"] = .number(Double(physicalMemoryBytes))
     }

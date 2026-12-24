@@ -2,7 +2,24 @@
 
 First-party Swift Package Manager SDK for GTM Easy growth analytics, native attribution, and ad-platform conversion APIs.
 
-The SDK sends events to the GTM Easy ingestion API, identifies users, persists an anonymous ID, captures the first-party device identifier (IDFV), persists click IDs (fbc/fbp/gclid/wbraid/gbraid/ttclid/msclkid/twclid/igshid), provides paywall + subscription typed helpers, captures flexible onboarding surveys, drives SKAdNetwork 4.0 conversion postbacks, and collects Apple Search Ads attribution. It does not use App Tracking Transparency or the advertising identifier (IDFA), so no `NSUserTrackingUsageDescription` is required.
+The SDK sends events to the GTM Easy ingestion API, identifies users, persists an anonymous ID, captures the first-party device identifier (IDFV), persists click IDs (fbc/fbp/gclid/wbraid/gbraid/ttclid/msclkid/twclid/igshid), provides paywall + subscription typed helpers, captures flexible onboarding surveys, drives SKAdNetwork 4.0 conversion postbacks, and collects Apple Search Ads attribution. It reads the App Tracking Transparency (ATT) status but never shows the prompt, and it does not link AdSupport: the advertising identifier (IDFA) is sent only if your app supplies it.
+
+## What's new (v0.12.0)
+
+- **Context for ad platforms.** `_ctx` now has `att_status`, `bundle_id`, `build_number`, `os_build` and
+  `first_open_at`, plus the values your app supplies: `idfa`, `odm_info`, `ad_user_data` and
+  `ad_personalization`. See [Ad measurement on iOS](#ad-measurement-on-ios).
+- **SKAdNetwork values are safe across launches.** Use `analytics.skan`. A relaunch no longer resets the
+  value to 0, a value never goes down inside a conversion window, and later windows are handled.
+  Opt in to `automaticSKANUpdates` to drive it from trial and purchase events.
+- **`app.first_open` survives a failed send.** It is kept and sent again, with the same event id and time, on
+  the next launch or foreground until the server accepts or permanently refuses it.
+- **Deprecated:** `GrowthSKAN.shared`. It now forwards to `analytics.skan` and does nothing before a
+  `GrowthAnalytics` exists.
+- **Changed:** `updateConversion` merges a lower value instead of applying it, and counts `revenue` only when
+  the new `currency` argument is USD (the default).
+
+An app that calls none of the new methods sends no IDFA, consent or `odm_info`.
 
 ## What's new (v0.11.0)
 
@@ -103,6 +120,9 @@ await purchases.sync()
 
 Rules:
 - Each transaction is reported at most once (completed + refunded separately).
+- Transactions are sent oldest first. If a send fails, later ones of the same subscription wait for the next
+  `sync()`, so a trial always arrives before its first payment (v0.12.0). A transaction the server permanently
+  refuses (400, 404, 409, 413 or 422) is not sent again and holds nothing back; its refund is not sent either.
 - First run baselines existing `Transaction.all` history without sending events.
 - Pass `isEnabled` per record — decide from `record.purchaseDate` (and `record.revocationDate`
   for refunds) whether tracking was allowed then and is allowed now. Suppressed sales are
@@ -153,6 +173,12 @@ Rules:
 | `_ctx.device_manufacturer` | `_ctx` | `Apple` |
 | `_ctx.os_version` | `_ctx` | system version |
 | `_ctx.physical_memory_bytes` | `_ctx` | physical RAM in bytes |
+| `_ctx.os_build` | `_ctx` | `kern.osversion` (`22F76`) |
+| `_ctx.bundle_id`, `_ctx.build_number` | `_ctx` | `CFBundleIdentifier`, `CFBundleVersion` |
+| `_ctx.first_open_at` | `_ctx` | ISO 8601, only when this SDK saw the first open |
+| `_ctx.att_status` | `_ctx` | iOS only: `authorized`, `denied`, `restricted`, `notDetermined` |
+| `_ctx.idfa`, `_ctx.odm_info` | `_ctx` | supplied by the app; `track` and `identify` only |
+| `_ctx.ad_user_data`, `_ctx.ad_personalization` | `_ctx` | booleans stated by the app; `track` and `identify` only |
 | click ids | `_ctx` | fbc/fbp/gclid/… |
 
 ## What's new (v0.6.0)
@@ -305,10 +331,14 @@ static let autoInstrument = GrowthAutoInstrument(
 `app.updated` carries `{ from_version, from_build, to_version, to_build, reason, is_real_update }`.
 Update adoption shows up in the dashboard's per-version breakdown; it is never an install.
 
-> **At-most-once:** the first-open flag is persisted *before* the event is sent and is never
-> retried, so the SDK never double-counts an install. The trade-off is that a device that is
-> offline on its very first launch (and never relaunches at the same version online) can miss
-> `app.first_open`. Freshly downloaded apps are almost always online, so this is rare.
+> **Kept until accepted:** the install is classified once and its `app.first_open` is stored before
+> it is sent. If the send fails, the SDK sends the same event (same `eventId`, `occurredAt` and version)
+> on the next launch or foreground, until the server accepts it. A permanent refusal (400, 404, 409, 413 or
+> 422) also ends it; 401 and 403 do not, because a wrong key can be repaired. If only the answer was lost, the
+> repeat has the same `eventId`, so the server can recognize it.
+
+Create one `GrowthAnalytics` and one `GrowthAutoInstrument` per app. Several instances that share the same
+`UserDefaults` are not supported.
 
 ## Identifying users
 
@@ -403,6 +433,131 @@ The SDK uses `AdServices` when available and sends the attribution token only to
 ```
 
 The GTM Easy server resolves the token with Apple's attribution API and stores the returned campaign metadata, not the raw token.
+
+## Ad measurement on iOS
+
+Everything here is optional.
+
+### 1. Get copies of Apple's postbacks
+
+Add both keys at the top level of your app's `Info.plist`. Apple uses only the registrable domain:
+
+```xml
+<key>NSAdvertisingAttributionReportEndpoint</key>
+<string>https://gtmeasy.com</string>
+<key>AttributionCopyEndpoint</key>
+<string>https://gtmeasy.com</string>
+```
+
+The first is for [SKAdNetwork](https://developer.apple.com/documentation/bundleresources/information-property-list/nsadvertisingattributionreportendpoint),
+the second for [AdAttributionKit](https://developer.apple.com/documentation/adattributionkit/configuring-an-advertised-app)
+(shown in Xcode as "AdAttributionKit - Postback Copy URL").
+
+To also receive copies of re-engagement postbacks, add the optional Boolean key
+`EligibleForAdAttributionKitReengagementPostbackCopies` with the value `YES`.
+
+### 2. Set conversion values
+
+```swift
+let analytics = GrowthAnalytics(
+  configuration: .init(app: "<gtm-easy-app-id>", writeKey: "<per-app-write-key>", automaticSKANUpdates: true)
+)
+```
+
+With `GrowthAutoInstrument.start()`, this registers the install on the first launch, opens the later
+conversion windows (days 3 to 7 and 8 to 35), and raises the value on `trial.started` and on the first paid
+`purchase.completed`. Renewals, refunds, family sharing and sandbox purchases do not count. Revenue counts
+only in USD; a purchase in another currency still counts as a purchase. Automatic updates run only when
+`environment` is `.production`.
+
+A payment that follows a free trial counts only if this device saw the trial. With `trackTrialStarted`, pass
+the `transactionId`; `GrowthPurchaseTracker` does this for you.
+
+To set values yourself:
+
+```swift
+await autoInstrument.start()                    // first, so an existing install is recognized
+await analytics.skan.registerForAttribution()   // every launch; calls Apple only when needed
+await analytics.skan.updateConversion(funnel: .purchase, revenue: 9.99, currency: "USD")
+```
+
+**Only new installs get updates.** Apple has no call to read the current value, and
+[a later update replaces an earlier one](https://developer.apple.com/documentation/storekit/skadnetwork/updatepostbackconversionvalue(_:coarsevalue:lockwindow:completionhandler:)).
+So the SDK sends nothing for an install whose earlier value it cannot know: one first launched with an SDK before
+0.12.0, or one that existed before tracking (`markInstalledBeforeTracking()` or the install probe). If your app
+set conversion values without this SDK before, call `markInstalledBeforeTracking()` for existing users. The gap
+closes by itself, because Apple's last window ends after 35 days.
+
+The windows start when Apple accepts the first update, so call `registerForAttribution()` on the first launch.
+Apple's pages differ here: [one says](https://developer.apple.com/documentation/adattributionkit/testing-adattributionkit-with-developer-mode)
+the window begins with the first update, [another](https://developer.apple.com/documentation/storekit/receiving-postbacks-in-multiple-conversion-windows)
+with the first launch. Registering on the first launch makes both the same.
+
+The SDK calls SKAdNetwork only. The system
+[mirrors those calls into AdAttributionKit](https://developer.apple.com/documentation/adattributionkit/adattributionkit-skadnetwork-interoperability).
+Do not let another SDK set conversion values in the same app: the last call wins.
+
+### 3. Ask for permission, then supply the IDFA
+
+The SDK never shows the ATT prompt. Your app needs `NSUserTrackingUsageDescription` and must ask while it is active:
+
+```swift
+import AdSupport
+import AppTrackingTransparency
+
+// On every launch, once the app is active. The prompt appears only the first time.
+if await ATTrackingManager.requestTrackingAuthorization() == .authorized {
+  await analytics.setAdvertisingIdentifier(ASIdentifierManager.shared().advertisingIdentifier)
+}
+```
+
+The IDFA stays in memory, is ignored unless ATT is `authorized`, and is dropped when the user withdraws
+permission. Remember to declare it in your App Store privacy answers.
+
+### 4. State consent
+
+```swift
+await analytics.setAdConsent(adUserData: true, adPersonalization: false)
+```
+
+Call it when your consent dialog closes. Leave a value `nil` when you do not know it. It is kept on the device
+and is not cleared by `reset()`.
+
+### 5. Google on-device measurement (optional)
+
+Add Google's [GoogleAdsOnDeviceConversion](https://developers.google.com/app-conversion-tracking/api/integrated-conversion-measurement)
+package and pass its result to the SDK:
+
+```swift
+import GoogleAdsOnDeviceConversion
+
+let autoInstrument = GrowthAutoInstrument(
+  analytics: analytics,
+  odmInfoProvider: { firstLaunchAt in
+    ConversionManager.sharedInstance.setFirstLaunchTime(firstLaunchAt)
+    return await withCheckedContinuation { continuation in
+      ConversionManager.sharedInstance.fetchAggregateConversionInfo(for: .installation) { info, _ in
+        continuation.resume(returning: info)
+      }
+    }
+  }
+)
+```
+
+It runs only before `app.first_open`, which waits up to `odmInfoTimeout` (3 seconds). The value is stored and
+sent with later conversions too.
+
+### What is measured
+
+| | ATT `authorized` | Any other ATT status |
+|---|---|---|
+| GTM Easy dashboard (your own analytics) | yes | yes |
+| Meta, TikTok app events | yes, if consent allows | not sent |
+| Google app conversions | yes, if consent allows | aggregate form only, and only with `gbraid` or `odm_info` |
+| Apple postbacks (SKAdNetwork, AdAttributionKit) | yes, aggregated | yes, aggregated |
+
+The GTM Easy server applies these rules. A user who has not been asked yet is `notDetermined`, so events sent
+before the prompt, usually including `app.first_open`, are in the right-hand column.
 
 ## Supported Platforms
 

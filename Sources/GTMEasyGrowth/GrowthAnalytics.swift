@@ -32,6 +32,13 @@ public actor GrowthAnalytics {
   // session stable — otherwise two events fired back-to-back at launch could each
   // regenerate a different id before the first write lands.
   private var anonymousIdCache: String?
+  /// Advertising values the host app supplied. Internal for the setters in `GrowthAdContext.swift`.
+  var adContext: GrowthAdContext
+  private let attStatus: @Sendable () -> GrowthATTStatus?
+  /// Last queued ad context write.
+  private var adContextWrite: Task<Void, Never>?
+  /// When this SDK saw the first open. `nil` when it did not, so it is never guessed.
+  private var firstOpenAt: Date?
   private let encoder = JSONEncoder()
   private let decoder = JSONDecoder()
 
@@ -43,6 +50,8 @@ public actor GrowthAnalytics {
   /// state (identity, anonymous id, click ids, install state, purchase ledger), so a later
   /// production build on the same device still reports its install and purchases.
   public nonisolated let isSuppressed: Bool
+  /// SKAdNetwork conversion values for this app. Does nothing when `isSuppressed`.
+  public nonisolated let skan: GrowthSKAN
 
   public init(
     configuration: GrowthAnalyticsConfiguration,
@@ -61,14 +70,18 @@ public actor GrowthAnalytics {
     )
   }
 
-  /// Test seam: `buildChannelProbes` replaces the cached live detection when non-nil.
+  /// Test seam: `buildChannelProbes` replaces the cached live detection when non-nil, and
+  /// `attStatus`, `skanPoster` and `now` replace the live system calls.
   init(
     configuration: GrowthAnalyticsConfiguration,
     session: GrowthHTTPSession = URLSession.shared,
     deviceIdentifiers: GrowthDeviceIdentifiers = .shared,
     clickIdStore: GrowthClickIdStore? = nil,
     systemContext: GrowthSystemContextProviding = LiveGrowthSystemContextProvider.shared,
-    buildChannelProbes: GrowthBuildChannelProbes?
+    buildChannelProbes: GrowthBuildChannelProbes?,
+    attStatus: @escaping @Sendable () -> GrowthATTStatus? = { GrowthATTStatus.current() },
+    skanPoster: GrowthSKANPoster? = .live,
+    now: @escaping @Sendable () -> Date = { Date() }
   ) {
     // A non-nil override always wins and skips detection entirely.
     let channel = configuration.buildChannel
@@ -90,10 +103,25 @@ public actor GrowthAnalytics {
       ? GrowthClickIdStore(defaults: configuration.userDefaults, persistent: false)
       : clickIdStore ?? GrowthClickIdStore(defaults: configuration.userDefaults)
     self.systemContext = systemContext
+    self.attStatus = attStatus
+    self.adContext = GrowthAdContext(defaults: configuration.userDefaults)
+    let defaults = configuration.userDefaults
+    self.firstOpenAt = GrowthInstallState(defaults: defaults).firstOpenAt
+    let isNewInstall = [
+      StorageKeys.anonymousId, StorageKeys.userId, GrowthInstallState.Keys.firstOpenFired, GrowthPurchaseLedger.baselinedKey,
+    ].allSatisfy { defaults.object(forKey: $0) == nil }
+    self.skan = GrowthSKAN(
+      defaults: configuration.userDefaults,
+      isSuppressed: suppressed,
+      isNewInstall: isNewInstall,
+      poster: skanPoster,
+      now: now
+    )
     // Hydrate persisted identity (UserDefaults reads are synchronous).
     self.userId = configuration.userDefaults.string(forKey: StorageKeys.userId)
     self.username = configuration.userDefaults.string(forKey: StorageKeys.username)
     self.email = configuration.userDefaults.string(forKey: StorageKeys.email)
+    skan.becomeShared()
     if suppressed { Self.logSuppressed(configuration: configuration, channel: channel) }
   }
 
@@ -215,7 +243,7 @@ public actor GrowthAnalytics {
     await persistIdentity()
 
     var enrichedTraits = traits
-    enrichedTraits["_ctx"] = .object(await commonContext())
+    enrichedTraits["_ctx"] = .object(await commonContext(includeAdvertising: true, buildNumber: buildNumber))
     let sys = systemContext.current()
 
     let body = IdentifyBody(
@@ -235,7 +263,7 @@ public actor GrowthAnalytics {
       traits: enrichedTraits
     )
     if configuration.debug {
-      await GrowthDebugSink.shared.record(.init(kind: .identify, label: self.userId ?? self.username ?? self.email ?? "<anonymous>", properties: enrichedTraits))
+      await GrowthDebugSink.shared.record(.init(kind: .identify, label: self.userId ?? self.username ?? self.email ?? "<anonymous>", properties: GrowthAdContext.redacted(enrichedTraits)))
     }
     return try await post(body, path: "/api/v1/growth/users")
   }
@@ -245,6 +273,29 @@ public actor GrowthAnalytics {
     let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
     return trimmed.isEmpty ? nil : trimmed
   }
+
+  /// The only way to read ATT: a status other than `authorized` drops a held IDFA at once.
+  func currentATTStatus() -> GrowthATTStatus? {
+    let status = attStatus()
+    if status != .authorized { adContext.dropIDFA() }
+    return status
+  }
+
+  /// Memory-only when `isSuppressed`. Writes run one after the other and each one stores the
+  /// values current at that moment, so an older write can never replace a newer value.
+  func persistAdContext() async {
+    guard !isSuppressed else { return }
+    let previous = adContextWrite
+    let write = Task {
+      await previous?.value
+      await adContext.persist(to: configuration.userDefaults)
+    }
+    adContextWrite = write
+    await write.value
+  }
+
+  /// `GrowthAutoInstrument` reports what it recorded, because it can use other `UserDefaults`.
+  func setFirstOpenAt(_ date: Date?) { firstOpenAt = date }
 
   private func persistIdentity() async {
     guard !isSuppressed else { return }
@@ -266,12 +317,48 @@ public actor GrowthAnalytics {
     appVersionOverride: String? = nil,
     buildNumberOverride: String? = nil
   ) async throws -> GrowthIngestResponse {
+    try await send(
+      eventName, properties: properties, metricValue: metricValue, metricLabel: metricLabel,
+      appVersion: appVersionOverride, buildNumber: buildNumberOverride
+    )
+  }
+
+  /// Send the install event that `GrowthAutoInstrument` keeps until the server accepts it. Every
+  /// attempt has the same id and time, which the server uses to recognize a repeat.
+  func deliver(_ pending: GrowthPendingFirstOpen) async -> GrowthDeliveryResult {
+    await GrowthDeliveryResult {
+      _ = try await send(
+        "app.first_open", appVersion: pending.appVersion, buildNumber: pending.buildNumber,
+        eventId: pending.eventId, occurredAt: Self.iso8601Milliseconds(pending.occurredAt)
+      )
+    }
+  }
+
+  private func send(
+    _ eventName: String,
+    properties: [String: GrowthJSONValue] = [:],
+    metricValue: Double? = nil,
+    metricLabel: String? = nil,
+    appVersion appVersionOverride: String? = nil,
+    buildNumber buildNumberOverride: String? = nil,
+    eventId: String? = nil,
+    occurredAt: String? = nil
+  ) async throws -> GrowthIngestResponse {
     if isSuppressed {
       await mirrorSuppressed(.track, label: eventName, properties: properties)
       return GrowthIngestResponse(event: nil, warnings: [])
     }
+    // Before the network call, so an offline device still reports its conversion. Queued, not
+    // awaited, so Apple's answer never delays the event.
+    if configuration.automaticSKANUpdates, configuration.environment == .production {
+      let update = GrowthSKANUpdate.from(
+        event: eventName, properties: properties, metricValue: metricValue, metricLabel: metricLabel
+      )
+      if update != nil || eventName == "app.first_open" || eventName == "app.opened" { await skan.enqueue(update) }
+    }
+    let eventBuildNumber = buildNumberOverride ?? buildNumber
     var enrichedProperties = properties
-    enrichedProperties["_ctx"] = .object(await commonContext())
+    enrichedProperties["_ctx"] = .object(await commonContext(includeAdvertising: true, buildNumber: eventBuildNumber))
     let sys = systemContext.current()
 
     let body = EventBody(
@@ -280,26 +367,27 @@ public actor GrowthAnalytics {
       userId: userId,
       anonymousId: anonymousId(),
       deviceId: nil,
+      eventId: eventId,
       eventName: eventName,
       platform: platform,
       // Lifecycle callers (GrowthAutoInstrument) resolve the version via injectable providers
       // that can differ from `Bundle.main`; honour their resolved value so app.first_open /
       // app.updated land in the right first-class version columns. Falls back to the bundle.
       appVersion: appVersionOverride ?? appVersion,
-      buildNumber: buildNumberOverride ?? buildNumber,
+      buildNumber: eventBuildNumber,
       source: "native",
       country: nil,
       locale: sys.locale,
       timezone: sys.timezone,
       attributionProvider: nil,
       attributionId: nil,
-      occurredAt: iso8601Now(),
+      occurredAt: occurredAt ?? iso8601Now(),
       properties: enrichedProperties,
       metricValue: metricValue,
       metricLabel: metricLabel
     )
     if configuration.debug {
-      await GrowthDebugSink.shared.record(.init(kind: .track, label: eventName, properties: enrichedProperties))
+      await GrowthDebugSink.shared.record(.init(kind: .track, label: eventName, properties: GrowthAdContext.redacted(enrichedProperties)))
     }
     return try await post(body, path: "/api/v1/growth/events")
   }
@@ -310,13 +398,25 @@ public actor GrowthAnalytics {
   /// server-side CAPI forwarders can dedupe + match and dashboards can
   /// JSONExtract. Marketing device names are mapped server-side from
   /// `_ctx.device_model` (raw `utsname.machine`); clients never ship that table.
-  private func commonContext() async -> [String: GrowthJSONValue] {
+  ///
+  /// `includeAdvertising` adds the IDFA, `odm_info` and consent. Only `track` and `identify` can
+  /// reach an ad platform, so surveys leave them out.
+  private func commonContext(includeAdvertising: Bool = false, buildNumber: String?) async -> [String: GrowthJSONValue] {
     var ctx: [String: GrowthJSONValue] = [:]
     let device = await deviceIdentifiers.snapshot()
     for (k, v) in device.asProperties { ctx[k] = v }
     let clicks = await clickIdStore.snapshot()
     for (k, v) in clicks { ctx[k] = v }
     for (k, v) in systemContext.current().asContextProperties { ctx[k] = v }
+    if let bundleId = Bundle.main.bundleIdentifier { ctx["bundle_id"] = .string(bundleId) }
+    if let buildNumber { ctx["build_number"] = .string(buildNumber) }
+    if let firstOpenAt { ctx["first_open_at"] = .string(Self.iso8601Milliseconds(firstOpenAt)) }
+    // Read once, so the status and the IDFA in one event always agree.
+    let status = currentATTStatus()
+    if let status { ctx["att_status"] = .string(status.rawValue) }
+    if includeAdvertising {
+      for (k, v) in adContext.properties { ctx[k] = v }
+    }
     ctx["sdk"] = .string("gtm-easy-swift")
     ctx["sdk_version"] = .string(GrowthAnalytics.sdkVersion)
     return ctx
@@ -331,7 +431,7 @@ public actor GrowthAnalytics {
     await GrowthDebugSink.shared.record(.init(kind: kind, label: label, properties: marked, suppressed: true))
   }
 
-  public static let sdkVersion = "0.11.0"
+  public static let sdkVersion = "0.12.0"
 
   /// The configured environment. Read by `GrowthAutoInstrument` so its install probe can
   /// gate StoreKit checks to production.
@@ -364,7 +464,7 @@ public actor GrowthAnalytics {
     // and the server dedups, instead of minting a fresh UUID per attempt.
     let resolvedSubmissionId = submissionId ?? UUID().uuidString.lowercased()
     var enrichedProperties = properties
-    enrichedProperties["_ctx"] = .object(await commonContext())
+    enrichedProperties["_ctx"] = .object(await commonContext(buildNumber: buildNumber))
     let sys = systemContext.current()
     let body = SurveyBody(
       app: configuration.app,
@@ -467,6 +567,12 @@ public actor GrowthAnalytics {
 
   private var buildNumber: String? {
     Bundle.main.infoDictionary?["CFBundleVersion"] as? String
+  }
+
+  private static func iso8601Milliseconds(_ date: Date) -> String {
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return formatter.string(from: date)
   }
 
   private func iso8601Now() -> String {

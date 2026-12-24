@@ -4,6 +4,12 @@ import Foundation
 public enum GrowthPurchaseAction: Equatable, Sendable {
   case completed(GrowthPurchaseRecord)
   case refunded(GrowthPurchaseRecord)
+
+  var record: GrowthPurchaseRecord {
+    switch self {
+    case .completed(let record), .refunded(let record): return record
+    }
+  }
 }
 
 /// Durable, once-per-transaction bookkeeping for StoreKit purchase events.
@@ -17,8 +23,10 @@ public enum GrowthPurchaseAction: Equatable, Sendable {
 /// Two `GrowthPurchaseLedger` instances on the same `UserDefaults` must not be used
 /// concurrently — create a fresh instance after the previous one has finished.
 actor GrowthPurchaseLedger {
+  static let baselinedKey = "gtm_easy.purchases.baselined"
+
   private enum Keys {
-    static let baselined = "gtm_easy.purchases.baselined"
+    static let baselined = GrowthPurchaseLedger.baselinedKey
     static let completedIds = "gtm_easy.purchases.completed_ids"
     static let refundedIds = "gtm_easy.purchases.refunded_ids"
     static let suppressedIds = "gtm_easy.purchases.suppressed_ids"
@@ -81,12 +89,12 @@ actor GrowthPurchaseLedger {
   }
 
   /// Diff `records` against the ledger and return actions that still need to be
-  /// sent. A record revoked on first sight after baseline yields `.completed`
+  /// sent, oldest first (`Transaction.all` has no order). A record revoked on first sight after baseline yields `.completed`
   /// then `.refunded` so revenue nets out on the server.
   func pending(_ records: [GrowthPurchaseRecord]) -> [GrowthPurchaseAction] {
     var actions: [GrowthPurchaseAction] = []
 
-    for record in records {
+    for record in records.sorted(by: GrowthPurchaseRecord.isOlder) {
       let id = record.transactionId
       let completedKey = Self.completedFlightKey(id)
       let refundedKey = Self.refundedFlightKey(id)

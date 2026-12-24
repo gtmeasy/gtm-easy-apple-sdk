@@ -78,7 +78,7 @@ default endpoint) and an environment of `.production`.
 ## Testing the funnel end-to-end
 
 1. Launch the app — the first-party vendor identifier (IDFV) populates
-   `properties._ctx.idfv`. (No ATT prompt — the SDK does not use IDFA.)
+   `properties._ctx.idfv`. (No ATT prompt: the sample supplies no IDFA.)
 2. **Click IDs** tab → tap *Capture click IDs* on the prefilled URL. The
    next event will include `gclid`, `fbclid`, etc. in `_ctx`.
 3. **Identity** tab → fill in a user id + email, tap *Identify*. Watch the

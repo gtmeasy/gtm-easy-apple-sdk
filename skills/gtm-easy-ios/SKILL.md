@@ -5,7 +5,7 @@ description: Integrate the GTM Easy growth analytics SDK (`GTMEasyGrowth`) into 
 
 # GTM Easy iOS / macOS integration
 
-Wire `GTMEasyGrowth` (Swift Package, iOS 15+ / macOS 12+) into the host app. Covers SPM dependency, lifecycle setup, identify + track, click-id capture, paywall events, SKAdNetwork, and Apple Search Ads attribution. The SDK uses only the first-party IDFV — no ATT prompt, no IDFA.
+Wire `GTMEasyGrowth` (Swift Package, iOS 15+ / macOS 12+) into the host app. Covers SPM dependency, lifecycle setup, identify + track, click-id capture, paywall events, SKAdNetwork, and Apple Search Ads attribution. The SDK reads the ATT status but never shows the prompt, and sends an IDFA only if the app supplies it.
 
 ## Repo layout reference
 
@@ -89,9 +89,8 @@ with `suppressTestBuilds: true` when upgrading.
 
 ## 3. Launch sequence
 
-The SDK does **not** use App Tracking Transparency (ATT) or the advertising
-identifier (IDFA) — it collects only the first-party vendor identifier (IDFV),
-which needs no ATT prompt and no `NSUserTrackingUsageDescription`. Start
+The SDK never shows the App Tracking Transparency (ATT) prompt, so by default no
+`NSUserTrackingUsageDescription` is needed. For ad measurement see section 7. Start
 auto-instrumentation on launch:
 
 ```swift
@@ -194,14 +193,22 @@ await purchases.sync()
 - Refunds send negative `metricValue` so revenue MVs net out.
 - Sandbox/Xcode transactions include `store_environment` for server-side filtering.
 
-## 7. SKAdNetwork 4.0
+## 7. Ad measurement (v0.12.0)
+
+Full guide: README, "Ad measurement on iOS". In short:
+
+- `Info.plist`, both at the top level: `NSAdvertisingAttributionReportEndpoint` and `AttributionCopyEndpoint`, both `https://gtmeasy.com`. Optional for re-engagement: Boolean `EligibleForAdAttributionKitReengagementPostbackCopies` = `YES`.
+- SKAdNetwork: set `automaticSKANUpdates: true` in the configuration. Or call it yourself:
 
 ```swift
-try await GrowthSKAN.shared.registerForAttribution()
-try await GrowthSKAN.shared.updateConversion(funnel: .signedUp, revenue: 0, engagementBit: false, lockWindow: false)
+await GrowthClient.analytics.skan.registerForAttribution()   // every launch, after autoInstrument.start()
+await GrowthClient.analytics.skan.updateConversion(funnel: .onboarded)
 ```
 
-The SDK encodes Adjust-style CVs and calls `SKAdNetwork.updatePostbackConversionValue` for you.
+- Values never go down inside a conversion window. `revenue` counts only in USD. Installs first launched with an SDK before 0.12.0 get no updates, because their earlier value is unknown. `GrowthSKAN.shared` is deprecated. Do not add AdAttributionKit calls: the system mirrors SKAdNetwork updates.
+- IDFA: only if the app already asks for ATT permission. After `authorized`, on every launch: `await analytics.setAdvertisingIdentifier(ASIdentifierManager.shared().advertisingIdentifier)`.
+- Consent: `await analytics.setAdConsent(adUserData:adPersonalization:)`. Pass `nil` for unknown, never a guess.
+- Google on-device measurement: `GrowthAutoInstrument(analytics:odmInfoProvider:)`.
 
 ## 8. App Store Server Notifications V2
 
@@ -236,7 +243,7 @@ Attach free-form `metadata: [String: GrowthJSONValue]` to the whole submission (
 
 - **Don't construct `GrowthAnalytics` per call site.** It owns persistent state (mutex, userId, anon-id cache); use the singleton.
 - **Don't fire `app.first_open` from your own code.** `GrowthAutoInstrument.start()` is the only correct path.
-- **Don't add ATT/IDFA back in.** The SDK intentionally does not touch AppTrackingTransparency or the advertising identifier; it uses only the first-party IDFV.
+- **Don't add an ATT prompt or IDFA unless the user asks for ad measurement.** The SDK works without them. If they do ask, follow section 7 and declare the IDFA in the App Store privacy answers.
 - **Don't hash email/phone before passing to `identify`.** The server hashes; double-hashing breaks Enhanced Matching.
 - **Don't add `GTMEasyGrowthAPI` to the app target** unless you have a concrete reason to bypass `GrowthAnalytics`.
 - **Don't add `#if DEBUG` guards around analytics calls, and don't compute "is this a test build" yourself.** Set `suppressTestBuilds: true` (plus `buildChannel` for Mac TestFlight) in the configuration wrapper — all methods still return valid responses, call sites stay clean, and nothing is persisted that would hide the later production install. `#if DEBUG` inside the SDK package doesn't reflect the host app's configuration anyway.

@@ -34,6 +34,10 @@ public struct GrowthAnalyticsConfiguration {
   /// Overrides build-channel auto-detection. `nil` (the default) detects offline once per
   /// process; pass a value when detection can't see the channel (e.g. Mac TestFlight).
   public let buildChannel: GrowthBuildChannel?
+  /// When true, lifecycle, trial and purchase events also drive `GrowthAnalytics.skan`: app opens
+  /// register the install and open each conversion window, `trial.started` and the first paid
+  /// `purchase.completed` raise the value. Default false.
+  public let automaticSKANUpdates: Bool
 
   public init(
     app: String,
@@ -44,7 +48,8 @@ public struct GrowthAnalyticsConfiguration {
     debug: Bool = false,
     disabled: Bool = false,
     suppressTestBuilds: Bool = false,
-    buildChannel: GrowthBuildChannel? = nil
+    buildChannel: GrowthBuildChannel? = nil,
+    automaticSKANUpdates: Bool = false
   ) {
     self.app = app
     self.endpoint = endpoint
@@ -55,6 +60,7 @@ public struct GrowthAnalyticsConfiguration {
     self.disabled = disabled
     self.suppressTestBuilds = suppressTestBuilds
     self.buildChannel = buildChannel
+    self.automaticSKANUpdates = automaticSKANUpdates
   }
 
   /// Source-compatible initializer for pre-default-endpoint call sites that

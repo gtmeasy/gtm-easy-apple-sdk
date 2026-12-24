@@ -11,6 +11,9 @@ import StoreKit
 /// `transaction.finish()` — call it from your purchase flow after entitlement
 /// is granted.
 ///
+/// Transactions are sent oldest first, one batch at a time. After a failed send, later ones of the
+/// same subscription wait for the next `sync()`, so a trial always arrives before its payment.
+///
 /// Refunds send a negative `metricValue` so revenue metrics net out. Pass
 /// `isEnabled` to gate sends per record — the closure should reflect whether
 /// tracking was allowed at the transaction time (and for refunds at revocation
@@ -32,6 +35,8 @@ public actor GrowthPurchaseTracker {
   private var updatesTask: Task<Void, Never>?
   private var startTask: Task<Void, Never>?
   private var stopped = false
+  /// Last queued batch. Batches never overlap, so a payment cannot pass a trial still being sent.
+  private var batch: Task<Void, Never>?
 
   public init(
     analytics: GrowthAnalytics,
@@ -102,9 +107,22 @@ public actor GrowthPurchaseTracker {
   /// Report one verified transaction immediately (e.g. the value returned by
   /// `Product.purchase()`). Unverified results are ignored.
   public func track(_ transaction: Transaction) async {
+    await track(record: Self.record(from: transaction))
+  }
+
+  /// Test seam: StoreKit's `Transaction` cannot be created in a unit test.
+  func track(record: GrowthPurchaseRecord) async {
     guard !analytics.isSuppressed else { return }
     guard await ensureBaselined(with: await allRecords()) else { return }
-    await processRecords([Self.record(from: transaction)])
+    await processRecords(including: record)
+  }
+
+  /// StoreKit's history plus `record`, so an older transaction that is still unsent goes first.
+  /// `record` is added when it is absent: finished consumables can be missing from the history.
+  private func processRecords(including record: GrowthPurchaseRecord) async {
+    var records = await allRecords()
+    if !records.contains(where: { $0.transactionId == record.transactionId }) { records.append(record) }
+    await processRecords(records)
   }
 
   /// Convenience for `Product.PurchaseResult`: tracks `.success(.verified)`,
@@ -137,7 +155,7 @@ public actor GrowthPurchaseTracker {
       updatesTask = Task { [weak self] in
         for await result in Transaction.updates {
           guard case .verified(let transaction) = result else { continue }
-          await self?.processRecords([Self.record(from: transaction)])
+          await self?.processRecords(including: Self.record(from: transaction))
         }
       }
     }
@@ -147,6 +165,16 @@ public actor GrowthPurchaseTracker {
   private func shouldContinueProcessing() -> Bool { !stopped }
 
   private func processRecords(_ records: [GrowthPurchaseRecord]) async {
+    let previous = batch
+    let task = Task {
+      await previous?.value
+      await sendPending(records)
+    }
+    batch = task
+    await task.value
+  }
+
+  private func sendPending(_ records: [GrowthPurchaseRecord]) async {
     // A suppressed `track` is a successful noop, which would otherwise `markSent` here.
     guard !stopped, !analytics.isSuppressed else { return }
     let actions = await ledger.pending(records)
