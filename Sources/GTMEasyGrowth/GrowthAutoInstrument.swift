@@ -9,7 +9,7 @@ import AppKit
 #endif
 
 /// Fires the right install/lifecycle events with no per-event integration:
-/// - `app.first_open` exactly once, only for a genuine fresh install,
+/// - `app.first_open` once, only for a genuine fresh install, repeated until the server accepts it,
 /// - `app.updated` when the version/build changes between launches, or when the SDK first
 ///   runs on a device that pre-existed install tracking (never counted as an install),
 /// - `app.opened` on every foreground transition.
@@ -41,9 +41,13 @@ public actor GrowthAutoInstrument {
   private let now: @Sendable () -> Date
   private let appVersionProvider: @Sendable () -> String?
   private let buildNumberProvider: @Sendable () -> String?
-  private var observers: [NSObjectProtocol] = []
-  /// Overlapping `start()` calls share one classification, so none of them can count a second install.
-  private var launchTask: Task<Void, Never>?
+  private(set) var observers: [NSObjectProtocol] = []
+  /// Overlapping `start()` calls share one run.
+  private var startTask: Task<Void, Never>?
+  /// Launch and foreground share one delivery, so the same install is never in flight twice.
+  private var deliveryTask: Task<Void, Never>?
+  /// Install state from an earlier launch.
+  private let wasClassifiedBefore: Bool
 
   #if os(macOS)
   // macOS posts `didBecomeActive` at launch and on every re-activation (e.g. cmd-tab).
@@ -68,6 +72,7 @@ public actor GrowthAutoInstrument {
     self.analytics = analytics
     self.defaults = defaults
     self.installState = GrowthInstallState(defaults: defaults)
+    self.wasClassifiedBefore = GrowthInstallState(defaults: defaults).firstOpenFired
     self.probe = installProbe
     self.odmInfoProvider = odmInfoProvider
     self.odmInfoTimeout = odmInfoTimeout
@@ -77,18 +82,20 @@ public actor GrowthAutoInstrument {
     self.buildNumberProvider = buildNumber
   }
 
+  /// Overlapping calls share one run: one classification, one `app.opened`, one set of observers.
   public func start() async {
+    if let startTask { return await startTask.value }
+    let task = Task { await self.performStart() }
+    startTask = task
+    await task.value
+    startTask = nil
+  }
+
+  private func performStart() async {
     let environment = await analytics.getEnvironment()
     // Emit the install/update classification BEFORE `app.opened` so the inaugural event
     // for an install is `app.first_open`, not a bare open.
-    if let launchTask {
-      await launchTask.value
-    } else {
-      let task = Task { await self.resolveAndFireLaunch(environment: environment) }
-      launchTask = task
-      await task.value
-      launchTask = nil
-    }
+    await resolveAndFireLaunch(environment: environment)
     await fireAppOpen()
     #if os(macOS)
     isActive = true
@@ -107,6 +114,7 @@ public actor GrowthAutoInstrument {
   public func markInstalledBeforeTracking() async {
     // Suppressed builds must not leave install state behind for a later production build.
     guard !analytics.isSuppressed else { return }
+    if !installState.firstOpenFired { await analytics.skan.stopUpdates() }
     await installState.markInstalledBeforeTracking(
       currentVersion: appVersionProvider(),
       currentBuild: buildNumberProvider()
@@ -117,7 +125,9 @@ public actor GrowthAutoInstrument {
     // Before the probe and `resolveLaunch`, which persists first-open + baseline before
     // sending — a suppressed send would otherwise "succeed" as a noop and burn the install.
     guard !analytics.isSuppressed else { return }
-    let launchedAt = now()
+    // Install state older than the SKAN state: the app keeps the two in different `UserDefaults`.
+    if wasClassifiedBefore, analytics.skan.isNewInstall { await analytics.skan.stopUpdates() }
+    var launchedAt = now()
     let version = appVersionProvider()
     let build = buildNumberProvider()
     // Pass the current value in `AppTransaction.originalAppVersion`'s key space so the probe can
@@ -134,9 +144,15 @@ public actor GrowthAutoInstrument {
       ? .unknown
       : await probe.priorInstallSignal(environment: environment, currentVersion: originalKeySpaceCurrent)
 
-    // Before `resolveLaunch`, which marks the install as counted: if the app is killed during
-    // this wait, the next launch still sends `app.first_open`.
-    if !installState.firstOpenFired, signal != .existed { await collectODMInfo(firstLaunchAt: launchedAt) }
+    if signal == .existed {
+      await analytics.skan.stopUpdates()
+    } else if !installState.firstOpenFired {
+      // Before `resolveLaunch`, which classifies the install: if the app is killed during the
+      // wait, the next launch still counts it. Events sent meanwhile already have the time.
+      launchedAt = await installState.rememberFirstLaunch(launchedAt)
+      await analytics.setFirstOpenAt(launchedAt)
+      await collectODMInfo(firstLaunchAt: launchedAt)
+    }
 
     let launch = await installState.resolveLaunch(
       currentVersion: version,
@@ -146,11 +162,11 @@ public actor GrowthAutoInstrument {
       trackBuildChanges: trackBuildChanges,
       now: launchedAt
     )
-    await analytics.setFirstOpenAt(installState.installAt)
+    await analytics.setFirstOpenAt(installState.firstOpenAt)
+    // Also when an earlier launch could not deliver it.
+    await deliverPendingFirstOpen()
 
     switch launch {
-    case .freshInstall:
-      do { _ = try await analytics.trackFirstOpen(appVersion: version, buildNumber: build) } catch { /* never crash the host app */ }
     case let .update(reason, fromVersion, fromBuild):
       do {
         _ = try await analytics.trackAppUpdated(
@@ -168,9 +184,26 @@ public actor GrowthAutoInstrument {
           await installState.persistBaseline(version, build)
         }
       } catch { /* swallow — baseline unchanged on failure, so the update retries next launch */ }
-    case .launch:
+    case .freshInstall, .launch:
       break
     }
+  }
+
+  private func deliverPendingFirstOpen() async {
+    guard !analytics.isSuppressed else { return }
+    if let deliveryTask { return await deliveryTask.value }
+    guard let pending = installState.pendingFirstOpen else { return }
+    let task = Task {
+      if await analytics.deliver(pending) { await installState.clearPendingFirstOpen() }
+    }
+    deliveryTask = task
+    await task.value
+    deliveryTask = nil
+  }
+
+  private func handleForeground() async {
+    await deliverPendingFirstOpen()
+    await fireAppOpen()
   }
 
   /// Bounded wait. The provider stores its own answer, so one that arrives after the timeout is
@@ -193,6 +226,7 @@ public actor GrowthAutoInstrument {
   }
 
   private func observeForegroundTransitions() {
+    guard observers.isEmpty else { return }
     #if canImport(UIKit) && os(iOS)
     let token = NotificationCenter.default.addObserver(
       forName: UIApplication.didBecomeActiveNotification,
@@ -200,7 +234,7 @@ public actor GrowthAutoInstrument {
       queue: .main
     ) { [weak self] _ in
       guard let self else { return }
-      Task { await self.fireAppOpen() }
+      Task { await self.handleForeground() }
     }
     observers.append(token)
     #elseif canImport(AppKit) && os(macOS)
@@ -233,11 +267,11 @@ public actor GrowthAutoInstrument {
     // is skipped — only inactive→active transitions count as a new open.
     if isActive { return }
     isActive = true
-    await fireAppOpen()
+    await handleForeground()
   }
   #endif
 
   /// Timestamp of the first launch we observed for this install. Useful for SKAN
   /// engagement windows and retention math without server roundtrips.
-  public var installAt: Date? { installState.installAt }
+  public var installAt: Date? { installState.firstOpenAt }
 }

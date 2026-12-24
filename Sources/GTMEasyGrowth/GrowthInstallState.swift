@@ -32,6 +32,14 @@ enum GrowthLaunchType: Equatable, Sendable {
   case launch
 }
 
+/// An `app.first_open` the server has not accepted yet. Every attempt sends the same values.
+struct GrowthPendingFirstOpen: Codable, Equatable, Sendable {
+  let eventId: String
+  let occurredAt: Date
+  let appVersion: String?
+  let buildNumber: String?
+}
+
 /// Owns the durable install/update bookkeeping in `UserDefaults` and the pure decision
 /// that turns (persisted state + current version + OS signal) into a `GrowthLaunchType`.
 ///
@@ -43,6 +51,7 @@ struct GrowthInstallState {
   enum Keys {
     static let firstOpenFired = "gtm_easy_growth_first_open_fired"
     static let installAt = "gtm_easy_growth_install_at"
+    static let pendingFirstOpen = "gtm_easy_growth_pending_first_open"
     static let lastAppVersion = "gtm_easy_growth_last_app_version"
     static let lastBuildNumber = "gtm_easy_growth_last_build_number"
   }
@@ -51,6 +60,28 @@ struct GrowthInstallState {
 
   /// Whether `app.first_open` has already been accounted for on this install.
   var firstOpenFired: Bool { defaults.bool(forKey: Keys.firstOpenFired) }
+
+  /// When this SDK saw the first open. `nil` while the install is not classified yet, and for an
+  /// install that existed before tracking.
+  var firstOpenAt: Date? { firstOpenFired ? installAt : nil }
+
+  /// Written together with the first-open flag, and removed only when the server accepted it.
+  /// Installs counted by an SDK before 0.12.0 have none, so they never send a second one.
+  var pendingFirstOpen: GrowthPendingFirstOpen? {
+    defaults.data(forKey: Keys.pendingFirstOpen).flatMap { try? JSONDecoder().decode(GrowthPendingFirstOpen.self, from: $0) }
+  }
+
+  func clearPendingFirstOpen() async {
+    await growthPersistOnMainAndWait { [defaults] in defaults.removeObject(forKey: Keys.pendingFirstOpen) }
+  }
+
+  /// Remember when an unclassified install first launched, so a kill before classification does
+  /// not move that time to the next launch. Returns the remembered time.
+  func rememberFirstLaunch(_ now: Date) async -> Date {
+    if let installAt { return installAt }
+    await growthPersistOnMainAndWait { [defaults] in defaults.set(now.timeIntervalSince1970, forKey: Keys.installAt) }
+    return now
+  }
 
   /// Timestamp of the first launch we observed for this install.
   var installAt: Date? {
@@ -98,19 +129,29 @@ struct GrowthInstallState {
     }
 
     // First SDK run on this install.
-    await growthPersistOnMainAndWait { [defaults] in defaults.set(true, forKey: Keys.firstOpenFired) }
     if signal == .existed {
       // Pre-existing install adopting the SDK: record it, but never count it as an install.
       // No `install_at` — we don't know the real install date. We mark first-open + adopt the
       // baseline BEFORE sending (at-most-once): if this one adoption event fails to send it is
       // lost, which is the safe tradeoff — retrying would re-run the probe and a flaky probe
       // could then misclassify a pre-existing user as a brand-new install.
+      await growthPersistOnMainAndWait { [defaults] in
+        defaults.set(true, forKey: Keys.firstOpenFired)
+        defaults.removeObject(forKey: Keys.installAt)
+      }
       await persistBaseline(currentVersion, currentBuild)
       return .update(reason: .preExistingInstall, fromVersion: nil, fromBuild: nil)
     }
-    // `.fresh` or `.unknown` → treat as a genuine fresh install (never under-count). At-most-once:
-    // baseline persisted before send so a failed install is never re-counted.
-    await growthPersistOnMainAndWait { [defaults] in defaults.set(now.timeIntervalSince1970, forKey: Keys.installAt) }
+    // `.fresh` or `.unknown` → treat as a genuine fresh install (never under-count). The flag and
+    // the pending event are written in one step: a kill can neither lose nor repeat the install.
+    let pending = try? JSONEncoder().encode(GrowthPendingFirstOpen(
+      eventId: UUID().uuidString.lowercased(), occurredAt: now, appVersion: currentVersion, buildNumber: currentBuild
+    ))
+    await growthPersistOnMainAndWait { [defaults] in
+      defaults.set(true, forKey: Keys.firstOpenFired)
+      defaults.set(now.timeIntervalSince1970, forKey: Keys.installAt)
+      defaults.set(pending, forKey: Keys.pendingFirstOpen)
+    }
     await persistBaseline(currentVersion, currentBuild)
     return .freshInstall
   }
@@ -131,7 +172,10 @@ struct GrowthInstallState {
   /// are existing (e.g. signed-in, has local data).
   func markInstalledBeforeTracking(currentVersion: String?, currentBuild: String?) async {
     guard !defaults.bool(forKey: Keys.firstOpenFired) else { return }
-    await growthPersistOnMainAndWait { [defaults] in defaults.set(true, forKey: Keys.firstOpenFired) }
+    await growthPersistOnMainAndWait { [defaults] in
+      defaults.set(true, forKey: Keys.firstOpenFired)
+      defaults.removeObject(forKey: Keys.installAt)
+    }
     await setOrRemove(Keys.lastAppVersion, currentVersion)
     await setOrRemove(Keys.lastBuildNumber, currentBuild)
   }

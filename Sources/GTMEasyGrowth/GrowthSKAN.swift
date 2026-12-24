@@ -17,43 +17,73 @@ import StoreKit
 ///   needs before it sends a postback for that window;
 /// - a rejected update is tried again on the next call.
 ///
+/// Only an install whose first launch had this SDK version (0.12.0 or later) gets updates. Apple
+/// has no call to read the current value, and a later call replaces an earlier one, also with a
+/// lower value. For any other install the earlier value is unknown, so nothing is sent.
+///
 /// Fine value: revenue bucket (3 bits), funnel stage (2 bits), engagement (1 bit). The coarse
 /// value comes from the revenue bucket. When `GrowthAnalytics.isSuppressed`, nothing is called or
 /// stored.
 public actor GrowthSKAN {
-  /// Has no configuration, so it cannot know about `disabled` or `suppressTestBuilds`.
-  @available(*, deprecated, message: "Use analytics.skan, which respects disabled and suppressTestBuilds")
-  public static let shared = GrowthSKAN(defaults: .standard, isSuppressed: false, earlierFirstOpenAt: nil)
+  /// Forwards to `skan` of the app's `GrowthAnalytics`. Does nothing before one exists.
+  @available(*, deprecated, message: "Use analytics.skan")
+  public static let shared = GrowthSKAN()
 
   static let stateKey = "gtm_easy_growth_skan_state"
+  private static let configured = WeakSKANReference()
 
   private let defaults: UserDefaults
   private let isSuppressed: Bool
-  /// First open recorded in an *earlier* launch. Then this is not the first launch, even when no
-  /// SKAN state exists yet (SDK versions before 0.12.0 kept none).
-  private let earlierFirstOpenAt: Date?
+  private let isForwarder: Bool
+  nonisolated let isNewInstall: Bool
   private let poster: GrowthSKANPoster?
   private let now: @Sendable () -> Date
+  /// State of an install that has none stored. `nil`: the earlier value at Apple is unknown.
+  private let initialState: GrowthSKANState?
   /// Last queued operation. Each one reads, posts and stores before the next one starts.
   private var tail: Task<Void, Never>?
 
+  /// `isNewInstall`: no earlier launch left any SDK state on this device.
   init(
     defaults: UserDefaults,
     isSuppressed: Bool,
-    earlierFirstOpenAt: Date?,
+    isNewInstall: Bool,
     poster: GrowthSKANPoster? = .live,
     now: @escaping @Sendable () -> Date = { Date() }
   ) {
     self.defaults = defaults
     self.isSuppressed = isSuppressed
-    self.earlierFirstOpenAt = earlierFirstOpenAt
+    self.isForwarder = false
+    self.isNewInstall = isNewInstall
     self.poster = poster
     self.now = now
+    self.initialState = isNewInstall ? GrowthSKANState(firstLaunchAt: now()) : nil
+    // Stored now, not at the first update: a later launch must still see that this install is
+    // known from its first launch, and when that was.
+    if !isSuppressed, poster != nil, let initialState, defaults.data(forKey: Self.stateKey) == nil,
+       let data = try? JSONEncoder().encode(initialState) {
+      growthPersistOnMain { defaults.set(data, forKey: Self.stateKey) }
+    }
   }
+
+  /// The forwarder behind `shared`: no storage and no system call of its own.
+  private init() {
+    defaults = .standard
+    isSuppressed = true
+    isForwarder = true
+    isNewInstall = false
+    poster = nil
+    now = { Date() }
+    initialState = nil
+  }
+
+  /// Called once by `GrowthAnalytics`, so `shared` can find its instance.
+  nonisolated func becomeShared() { Self.configured.set(self) }
 
   /// Register the install and open the current conversion window. Safe on every launch and
   /// foreground: it calls Apple only when this window has no value yet.
   public func registerForAttribution() async {
+    if isForwarder { await Self.configured.get()?.registerForAttribution(); return }
     enqueue(nil)
     await flush()
   }
@@ -61,7 +91,8 @@ public actor GrowthSKAN {
   /// Raise the conversion value. A lower value than the current one is merged, not applied.
   ///
   /// `revenue` counts only when `currency` is USD, because the buckets are USD amounts.
-  /// `lockWindow` ends the current window early (iOS 16.1+); later updates in it are ignored.
+  /// `lockWindow` ends the current window early (iOS 16.1+). Once Apple accepts the lock, later
+  /// updates in that window are ignored.
   public func updateConversion(
     funnel: GrowthSKANFunnelStage,
     revenue: Double = 0,
@@ -69,6 +100,12 @@ public actor GrowthSKAN {
     lockWindow: Bool = false,
     currency: String? = "USD"
   ) async {
+    if isForwarder {
+      await Self.configured.get()?.updateConversion(
+        funnel: funnel, revenue: revenue, engagementBit: engagementBit, lockWindow: lockWindow, currency: currency
+      )
+      return
+    }
     enqueue(GrowthSKANUpdate(
       funnel: funnel, revenue: revenue, currency: currency, engagementBit: engagementBit, lockWindow: lockWindow
     ))
@@ -77,36 +114,48 @@ public actor GrowthSKAN {
 
   /// Queue an update without waiting for Apple's answer. `nil` only opens the current window.
   func enqueue(_ update: GrowthSKANUpdate?) {
-    guard !isSuppressed, let poster else { return }
-    let previous = tail
-    tail = Task {
-      await previous?.value
-      await self.perform(update, poster: poster)
+    enqueue { await $0.perform(update, poster: $1) }
+  }
+
+  /// This install is older than its SKAN state, so an unknown value may exist: stop for good.
+  func stopUpdates() async {
+    enqueue { skan, _ in
+      guard var state = skan.loadState(), !state.isStopped else { return }
+      state.isStopped = true
+      await skan.store(state)
     }
+    await flush()
   }
 
   func flush() async { await tail?.value }
 
-  private func perform(_ update: GrowthSKANUpdate?, poster: GrowthSKANPoster) async {
-    let date = now()
-    let stored = defaults.data(forKey: Self.stateKey).flatMap { try? JSONDecoder().decode(GrowthSKANState.self, from: $0) }
-    var state = stored ?? GrowthSKANState(firstLaunchAt: earlierFirstOpenAt ?? date, isFirstLaunch: earlierFirstOpenAt == nil)
-
-    let isOpen = state.advance(to: date, hasWindows: poster.hasWindows)
-    if isOpen, let update { state.apply(update, canLock: poster.hasWindows) }
-    guard isOpen, !state.isPosted else {
-      if state != stored { await store(state) }
-      return
+  private func enqueue(_ operation: @escaping @Sendable (isolated GrowthSKAN, GrowthSKANPoster) async -> Void) {
+    guard !isSuppressed, let poster else { return }
+    let previous = tail
+    tail = Task {
+      await previous?.value
+      await operation(self, poster)
     }
-    // Stored before the call: the first launch time must survive a kill or a failure.
-    await store(state)
-    guard await post(state, poster: poster) else { return }
-    state.isPosted = true
+  }
+
+  private func loadState() -> GrowthSKANState? {
+    defaults.data(forKey: Self.stateKey).flatMap { try? JSONDecoder().decode(GrowthSKANState.self, from: $0) } ?? initialState
+  }
+
+  private func perform(_ update: GrowthSKANUpdate?, poster: GrowthSKANPoster) async {
+    guard let loaded = loadState(), !loaded.isStopped else { return }
+    var state = loaded
+    guard state.advance(to: now(), hasWindows: poster.hasWindows) else { return }
+    if let update { state.apply(update, canLock: poster.hasWindows) }
+    // Stored before the call: transactions and values must survive a kill or a failure.
+    if state != loaded { await store(state) }
+    guard !state.isPosted, await post(state, poster: poster) else { return }
+    state.markAccepted()
     await store(state)
   }
 
   private func post(_ state: GrowthSKANState, poster: GrowthSKANPoster) async -> Bool {
-    let (fine, coarse, lock) = (state.fineValue, state.coarseValue, state.isLocked)
+    let (fine, coarse, lock) = (state.fineValue, state.coarseValue, state.wantsLock)
     // Bounded, so a call that never answers cannot block every later update.
     let accepted = await withTimeoutOrNil(seconds: 10) { () -> Bool? in
       do {
@@ -137,6 +186,14 @@ public actor GrowthSKAN {
     guard let data = try? JSONEncoder().encode(state) else { return }
     await growthPersistOnMainAndWait { [defaults] in defaults.set(data, forKey: Self.stateKey) }
   }
+}
+
+/// The `skan` of the app's `GrowthAnalytics`. Weak, so it lives exactly as long as that instance.
+private final class WeakSKANReference: @unchecked Sendable {
+  private let lock = NSLock()
+  private weak var value: GrowthSKAN?
+  func set(_ new: GrowthSKAN) { lock.lock(); value = new; lock.unlock() }
+  func get() -> GrowthSKAN? { lock.lock(); defer { lock.unlock() }; return value }
 }
 
 /// The system call, injectable for tests. `nil` on platforms without SKAdNetwork.
@@ -171,8 +228,9 @@ struct GrowthSKANUpdate: Equatable, Sendable {
   var currency: String?
   var engagementBit = false
   var lockWindow = false
-  /// The transaction id differs from the original one: a renewal, or the first payment after a trial.
-  var isFollowUpTransaction = false
+  /// StoreKit ids, when the event has them. They decide whether a payment is new or a renewal.
+  var transactionId: String?
+  var originalTransactionId: String?
 
   var revenueUSD: Double { currency?.uppercased() == "USD" ? revenue : 0 }
 
@@ -191,26 +249,26 @@ struct GrowthSKANUpdate: Equatable, Sendable {
       if case .number(let value)? = properties[key] { return value }
       return nil
     }
-    guard string("store_environment") ?? "production" == "production", properties["family_shared"] != .bool(true) else { return nil }
+    guard string("store_environment") ?? "production" == "production", properties["family_shared"] != .bool(true),
+          properties["revocation_date"] == nil else { return nil }
+    let transactionId = string("transaction_id")
+    let originalId = string("original_transaction_id") ?? transactionId
+    func update(_ funnel: GrowthSKANFunnelStage, revenue: Double = 0) -> GrowthSKANUpdate {
+      GrowthSKANUpdate(
+        funnel: funnel, revenue: revenue, currency: metricLabel ?? string("currency"),
+        transactionId: transactionId, originalTransactionId: originalId
+      )
+    }
 
     switch event {
     case "trial.started":
-      return GrowthSKANUpdate(funnel: .trial)
+      return update(.trial)
     case "purchase.completed":
       let price = metricValue ?? number("price")
+      if let price, price > 0 { return update(.purchase, revenue: price) }
       // StoreKit reports a free trial as a transaction with price 0.
-      guard let price, price > 0 else {
-        let isIntroductory = string("offer_type") == "introductory"
-        if price == nil, !isIntroductory { return GrowthSKANUpdate(funnel: .purchase) }
-        return isIntroductory ? GrowthSKANUpdate(funnel: .trial) : nil
-      }
-      let transaction = string("transaction_id"), original = string("original_transaction_id")
-      return GrowthSKANUpdate(
-        funnel: .purchase,
-        revenue: price,
-        currency: metricLabel ?? string("currency"),
-        isFollowUpTransaction: transaction != nil && original != nil && transaction != original
-      )
+      if string("offer_type") == "introductory" { return update(.trial) }
+      return price == nil ? update(.purchase) : nil
     default:
       return nil
     }
@@ -226,15 +284,27 @@ struct GrowthSKANState: Codable, Equatable {
   /// an ad signed with version 3 still reads it.
   private(set) var fineValue = 0
   private(set) var coarseValue = GrowthSKANCoarseValue.low
+  /// Apple accepted a lock for this window.
   private(set) var isLocked = false
+  /// A lock was requested. It blocks nothing until Apple accepts it.
+  private(set) var wantsLock = false
   /// False while Apple has not accepted the current values.
-  var isPosted: Bool
+  private(set) var isPosted = false
+  /// See `GrowthSKAN.stopUpdates()`.
+  var isStopped = false
+  /// Original transaction ids whose trial was seen here and whose first payment was not.
+  private(set) var openTrials: [String] = []
+  /// Transactions already handled, so a retry cannot count again in a later window.
+  private(set) var handledTransactions: [String] = []
 
-  init(firstLaunchAt: Date, isFirstLaunch: Bool) {
-    self.firstLaunchAt = firstLaunchAt
-    // After an upgrade from an SDK without state, the value already at Apple is unknown: do not
-    // reset it to 0.
-    self.isPosted = !isFirstLaunch
+  /// Per list. The windows end after 35 days, so an install stays far below it.
+  static let maxStoredIds = 200
+
+  init(firstLaunchAt: Date) { self.firstLaunchAt = firstLaunchAt }
+
+  mutating func markAccepted() {
+    isPosted = true
+    if wantsLock { isLocked = true }
   }
 
   /// Apple: the windows end 2, 7 and 35 days after the first launch. `nil` after the last one.
@@ -253,17 +323,16 @@ struct GrowthSKANState: Codable, Equatable {
       window = current
       coarseValue = .low
       isLocked = false
+      wantsLock = false
       isPosted = false
     }
     return true
   }
 
   mutating func apply(_ update: GrowthSKANUpdate, canLock: Bool) {
-    guard !isLocked else { return }
+    // First, so a transaction is remembered even when a locked window cannot use it.
+    guard isNewConversion(update), !isLocked else { return }
     let old = GrowthSKANConversionValue.decode(fine: fineValue)
-    // A renewal is not a new conversion. The first payment after a trial is.
-    if update.isFollowUpTransaction, old.funnel == .purchase { return }
-
     let bucket = GrowthSKANConversionValue.revenueBucket(update.revenueUSD)
     let fine = GrowthSKANConversionValue.fine(
       bucket: max(old.revenueBucket, bucket),
@@ -271,12 +340,35 @@ struct GrowthSKANState: Codable, Equatable {
       engagementBit: old.engagementBit || update.engagementBit
     )
     let coarse = max(coarseValue, GrowthSKANConversionValue.coarse(bucket))
-    let lock = canLock && update.lockWindow
-    guard fine != fineValue || coarse != coarseValue || lock else { return }
+    let lock = wantsLock || (canLock && update.lockWindow)
+    guard fine != fineValue || coarse != coarseValue || lock != wantsLock else { return }
     fineValue = fine
     coarseValue = coarse
-    isLocked = lock
+    wantsLock = lock
     isPosted = false
+  }
+
+  /// Records the transaction and tells whether it may raise the value. A transaction whose id
+  /// differs from its original id is a renewal, unless it is the first payment after a trial that
+  /// was seen on this device.
+  private mutating func isNewConversion(_ update: GrowthSKANUpdate) -> Bool {
+    guard let id = update.transactionId, let original = update.originalTransactionId else { return true }
+    guard !handledTransactions.contains(id) else { return false }
+    Self.remember(id, in: &handledTransactions)
+    let isFollowUp = id != original
+    if update.funnel == .trial {
+      if !openTrials.contains(original) { Self.remember(original, in: &openTrials) }
+      return !isFollowUp
+    }
+    guard isFollowUp else { return true }
+    guard let trial = openTrials.firstIndex(of: original) else { return false }
+    openTrials.remove(at: trial)
+    return true
+  }
+
+  private static func remember(_ id: String, in list: inout [String]) {
+    list.append(id)
+    if list.count > maxStoredIds { list.removeFirst(list.count - maxStoredIds) }
   }
 }
 

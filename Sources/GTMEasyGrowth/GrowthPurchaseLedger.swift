@@ -17,8 +17,10 @@ public enum GrowthPurchaseAction: Equatable, Sendable {
 /// Two `GrowthPurchaseLedger` instances on the same `UserDefaults` must not be used
 /// concurrently — create a fresh instance after the previous one has finished.
 actor GrowthPurchaseLedger {
+  static let baselinedKey = "gtm_easy.purchases.baselined"
+
   private enum Keys {
-    static let baselined = "gtm_easy.purchases.baselined"
+    static let baselined = GrowthPurchaseLedger.baselinedKey
     static let completedIds = "gtm_easy.purchases.completed_ids"
     static let refundedIds = "gtm_easy.purchases.refunded_ids"
     static let suppressedIds = "gtm_easy.purchases.suppressed_ids"

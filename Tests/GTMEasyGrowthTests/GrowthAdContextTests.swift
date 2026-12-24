@@ -156,6 +156,7 @@ final class GrowthAdContextTests: XCTestCase {
     let analytics = makeAnalytics(freshDefaults(), session: MockSession(response: okResponse), debug: true)
     await analytics.setAdvertisingIdentifier(idfa)
     await analytics.setOnDeviceMeasurementInfo("odm")
+    await analytics.setAdConsent(adUserData: true, adPersonalization: false)
     let label = "ad.redaction.\(UUID().uuidString)"
     _ = try await analytics.track(label)
     let recent = await GrowthDebugSink.shared.recent(limit: 200)
@@ -164,6 +165,65 @@ final class GrowthAdContextTests: XCTestCase {
     }
     XCTAssertEqual(ctx["idfa"], .string("<redacted>"))
     XCTAssertEqual(ctx["odm_info"], .string("<redacted>"))
+    XCTAssertEqual(ctx["ad_user_data"], .string("<redacted>"))
+    XCTAssertEqual(ctx["ad_personalization"], .string("<redacted>"))
+  }
+
+  func testSurveyAlsoDropsTheIDFAWhenPermissionIsWithdrawn() async throws {
+    let session = MockSession(response: #"{"submissionId":"s","accepted":1,"warnings":[]}"#)
+    let att = ATTStatusStub(.authorized)
+    let analytics = makeAnalytics(freshDefaults(), session: session, att: att)
+    await analytics.setAdvertisingIdentifier(idfa)
+    att.set(.denied)
+    _ = try await analytics.submitSurvey(surveyId: "s", responses: [.rating("r", 5)])
+    att.set(.authorized)
+    let held = await analytics.adContext.idfa
+    XCTAssertNil(held)
+  }
+
+  func testOverlappingWritesKeepTheNewestValues() async {
+    for _ in 0..<200 {
+      let defaults = freshDefaults()
+      let analytics = makeAnalytics(defaults, session: MockSession(response: okResponse))
+      await withTaskGroup(of: Void.self) { group in
+        for i in 0..<8 {
+          group.addTask { await analytics.setAdConsent(adUserData: i % 2 == 0, adPersonalization: nil) }
+          group.addTask { await analytics.setOnDeviceMeasurementInfo("odm-\(i)") }
+        }
+      }
+      let memory = await analytics.adContext
+      let stored = GrowthAdContext(defaults: defaults)
+      XCTAssertEqual(stored.adUserData, memory.adUserData)
+      XCTAssertEqual(stored.odmInfo, memory.odmInfo)
+    }
+  }
+
+  func testContextBuildNumberFollowsTheOverride() async throws {
+    let session = MockSession(response: okResponse)
+    _ = try await makeAnalytics(freshDefaults(), session: session).track("a", buildNumberOverride: "777")
+    let sent = try await contexts(session)
+    XCTAssertEqual(sent[0]["build_number"] as? String, "777")
+  }
+
+  func testEventDuringTheODMWaitHasTheFirstOpenTime() async throws {
+    let openedAt = Date(timeIntervalSince1970: 1_700_000_000)
+    for preExisting in [false, true] {
+      let defaults = freshDefaults()
+      let session = MockSession(response: okResponse)
+      let analytics = makeAnalytics(defaults, session: session)
+      let instrument = GrowthAutoInstrument(
+        analytics: analytics, defaults: defaults, now: { openedAt }, appVersion: { "1" }, buildNumber: { "1" },
+        odmInfoProvider: { _ in _ = try? await analytics.track("during.wait"); return nil }
+      )
+      if preExisting {
+        await instrument.markInstalledBeforeTracking()
+        _ = try await analytics.track("before.start")
+      }
+      await instrument.start()
+      await instrument.stop()
+      let sent = try await contexts(session)
+      XCTAssertEqual(sent[0]["first_open_at"] as? String, preExisting ? nil : "2023-11-14T22:13:20.000Z")
+    }
   }
 
   // MARK: - First open + ODM provider

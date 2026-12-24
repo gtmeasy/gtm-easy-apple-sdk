@@ -34,6 +34,8 @@ struct EventBody: Encodable {
   let userId: String?
   let anonymousId: String
   let deviceId: String?
+  /// Idempotency key (UUID), for events that can be sent more than once.
+  let eventId: String?
   let eventName: String
   let platform: String
   let appVersion: String?

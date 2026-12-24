@@ -72,9 +72,10 @@ struct GrowthAdContext {
     return true
   }
 
-  /// `_ctx` keys for the given status. Drops a held IDFA for good once permission is gone.
-  mutating func properties(status: GrowthATTStatus?) -> [String: GrowthJSONValue] {
-    if status != .authorized { idfa = nil }
+  /// Forget the IDFA for good: it must be supplied again after a new permission.
+  mutating func dropIDFA() { idfa = nil }
+
+  var properties: [String: GrowthJSONValue] {
     var out: [String: GrowthJSONValue] = [:]
     if let idfa { out["idfa"] = .string(idfa) }
     if let odmInfo { out["odm_info"] = .string(odmInfo) }
@@ -94,10 +95,10 @@ struct GrowthAdContext {
     }
   }
 
-  /// Copy of event properties for the debug sink, which also prints: identifiers are masked.
+  /// Copy of event properties for the debug sink, which also prints: values the app supplied for ads are masked.
   static func redacted(_ properties: [String: GrowthJSONValue]) -> [String: GrowthJSONValue] {
     guard case .object(var ctx)? = properties["_ctx"] else { return properties }
-    for key in ["idfa", "odm_info"] where ctx[key] != nil { ctx[key] = .string("<redacted>") }
+    for key in ["idfa", "odm_info", "ad_user_data", "ad_personalization"] where ctx[key] != nil { ctx[key] = .string("<redacted>") }
     var out = properties
     out["_ctx"] = .object(ctx)
     return out
@@ -109,7 +110,7 @@ public extension GrowthAnalytics {
   /// The SDK does not link AdSupport. The value is kept in memory only, ignored unless ATT is
   /// `authorized`, and dropped when permission is withdrawn, so call this on every launch.
   func setAdvertisingIdentifier(_ idfa: UUID?) {
-    adContext.setIDFA(idfa, status: attStatus())
+    adContext.setIDFA(idfa, status: currentATTStatus())
   }
 
   /// State the user's ad consent (Google's `ad_user_data` and `ad_personalization`). `nil` means
