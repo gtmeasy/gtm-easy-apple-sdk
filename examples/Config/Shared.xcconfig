@@ -26,9 +26,8 @@ TARGETED_DEVICE_FAMILY = 1,2
 GENERATE_INFOPLIST_FILE = YES
 INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationLandscapeRight UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationPortrait
 INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = UIInterfaceOrientationLandscapeRight UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown
-// No App Tracking Transparency: the GTM Easy SDK collects only the first-party
-// vendor identifier (IDFV) and never touches IDFA, so NSUserTrackingUsageDescription
-// is intentionally absent.
+// The GTM Easy SDK never shows the App Tracking Transparency prompt and this sample
+// supplies no IDFA, so NSUserTrackingUsageDescription is intentionally absent.
 
 // ==========================================
 // Entitlements

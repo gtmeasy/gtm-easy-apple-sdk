@@ -48,7 +48,6 @@ public enum GrowthClient {
     GrowthAutoInstrument(analytics: analytics)
   }()
 
-  /// SKAdNetwork helper — the SDK ships a process-shared actor for this.
-  @available(iOS 14.0, *)
-  public static var skan: GrowthSKAN { GrowthSKAN.shared }
+  /// SKAdNetwork helper, owned by the analytics instance.
+  public static var skan: GrowthSKAN { analytics.skan }
 }

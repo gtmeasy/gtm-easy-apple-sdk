@@ -5,9 +5,7 @@ import GTMEasyGrowth
 @main
 struct TwilarSampleApp: App {
   init() {
-    if #available(iOS 14.0, *) {
-      Task { await GrowthSKAN.shared.registerForAttribution() }
-    }
+    Task { await GrowthClient.skan.registerForAttribution() }
   }
 
   var body: some Scene {
@@ -26,9 +24,8 @@ struct TwilarSampleApp: App {
   /// `GrowthAutoInstrument.start()` fires `app.first_open` only once per
   /// install (UserDefaults-guarded) and `app.opened` on this launch.
   ///
-  /// The SDK does not use App Tracking Transparency or the advertising
-  /// identifier (IDFA) — only the first-party vendor identifier (IDFV) — so
-  /// there is no ATT prompt to sequence here.
+  /// The SDK never shows the App Tracking Transparency prompt, and this sample
+  /// does not ask for permission, so there is no prompt to sequence here.
   @MainActor
   private func launchSequence() async {
     await GrowthClient.autoInstrument.start()
