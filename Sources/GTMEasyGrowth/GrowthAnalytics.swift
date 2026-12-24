@@ -48,6 +48,8 @@ public actor GrowthAnalytics {
   /// state (identity, anonymous id, click ids, install state, purchase ledger), so a later
   /// production build on the same device still reports its install and purchases.
   public nonisolated let isSuppressed: Bool
+  /// SKAdNetwork conversion values for this app. Does nothing when `isSuppressed`.
+  public nonisolated let skan: GrowthSKAN
 
   public init(
     configuration: GrowthAnalyticsConfiguration,
@@ -67,7 +69,7 @@ public actor GrowthAnalytics {
   }
 
   /// Test seam: `buildChannelProbes` replaces the cached live detection when non-nil, and
-  /// `attStatus` replaces the live App Tracking Transparency status.
+  /// `attStatus` and `skanPoster` replace the live system calls.
   init(
     configuration: GrowthAnalyticsConfiguration,
     session: GrowthHTTPSession = URLSession.shared,
@@ -75,7 +77,8 @@ public actor GrowthAnalytics {
     clickIdStore: GrowthClickIdStore? = nil,
     systemContext: GrowthSystemContextProviding = LiveGrowthSystemContextProvider.shared,
     buildChannelProbes: GrowthBuildChannelProbes?,
-    attStatus: @escaping @Sendable () -> GrowthATTStatus? = { GrowthATTStatus.current() }
+    attStatus: @escaping @Sendable () -> GrowthATTStatus? = { GrowthATTStatus.current() },
+    skanPoster: GrowthSKANPoster? = .live
   ) {
     // A non-nil override always wins and skips detection entirely.
     let channel = configuration.buildChannel
@@ -99,7 +102,14 @@ public actor GrowthAnalytics {
     self.systemContext = systemContext
     self.attStatus = attStatus
     self.adContext = GrowthAdContext(defaults: configuration.userDefaults)
-    self.firstOpenAt = GrowthInstallState(defaults: configuration.userDefaults).installAt
+    let earlierFirstOpenAt = GrowthInstallState(defaults: configuration.userDefaults).installAt
+    self.firstOpenAt = earlierFirstOpenAt
+    self.skan = GrowthSKAN(
+      defaults: configuration.userDefaults,
+      isSuppressed: suppressed,
+      earlierFirstOpenAt: earlierFirstOpenAt,
+      poster: skanPoster
+    )
     // Hydrate persisted identity (UserDefaults reads are synchronous).
     self.userId = configuration.userDefaults.string(forKey: StorageKeys.userId)
     self.username = configuration.userDefaults.string(forKey: StorageKeys.username)
@@ -288,6 +298,14 @@ public actor GrowthAnalytics {
     if isSuppressed {
       await mirrorSuppressed(.track, label: eventName, properties: properties)
       return GrowthIngestResponse(event: nil, warnings: [])
+    }
+    // Before the network call, so an offline device still reports its conversion. Queued, not
+    // awaited, so Apple's answer never delays the event.
+    if configuration.automaticSKANUpdates {
+      let update = GrowthSKANUpdate.from(
+        event: eventName, properties: properties, metricValue: metricValue, metricLabel: metricLabel
+      )
+      if update != nil || eventName == "app.first_open" || eventName == "app.opened" { await skan.enqueue(update) }
     }
     var enrichedProperties = properties
     enrichedProperties["_ctx"] = .object(await commonContext(includeAdvertising: true))
